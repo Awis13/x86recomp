@@ -374,7 +374,10 @@ add_library(recomp_dinput8 SHARED src/runtime/hle/dinput8.cpp)
 target_link_libraries(recomp_dinput8 PUBLIC recomp_runtime recomp_xinput)
 if(RECOMP_IOS)
   target_link_libraries(recomp_dinput8 PRIVATE objc)  # the pointer lock's state, for the log
-  target_link_libraries(recomp_runtime PRIVATE objc)  # the pointer's style (user32_window.cpp)
+endif()
+if(APPLE)
+  # iOS: the pointer's style; macOS: the display's notch (user32_window.cpp)
+  target_link_libraries(recomp_runtime PRIVATE objc)
 endif()
 
 # Direct3D 9 and D3DX 9 over gfx::Device.
