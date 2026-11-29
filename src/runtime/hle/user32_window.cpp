@@ -6,6 +6,11 @@
 // the guest WndProc. Messages Windows sends synchronously (creation,
 // activation, size) are delivered by calling the WndProc directly.
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
 #include <SDL3/SDL.h>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -846,6 +851,25 @@ void UpdateFullscreenAll() {
 
 bool OnMainThread() { return std::this_thread::get_id() == g_main_thread_id; }
 
+// The primary display's notch (NSScreen.safeAreaInsets.top) in points; 0
+// without one or off macOS. Through the Objective-C runtime: AppKit is
+// loaded with SDL's video.
+double MacNotchInsetPoints() {
+#if defined(__APPLE__) && TARGET_OS_OSX
+  struct EdgeInsets { double top, left, bottom, right; };
+  Class screen = objc_getClass("NSScreen");
+  if (!screen) return 0;
+  id screens = reinterpret_cast<id (*)(Class, SEL)>(objc_msgSend)(screen, sel_registerName("screens"));
+  if (!screens) return 0;
+  id first = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(screens, sel_registerName("firstObject"));
+  if (!first || !class_respondsToSelector(object_getClass(first), sel_registerName("safeAreaInsets"))) return 0;
+  const EdgeInsets in = reinterpret_cast<EdgeInsets (*)(id, SEL)>(objc_msgSend)(first, sel_registerName("safeAreaInsets"));
+  return in.top;
+#else
+  return 0;
+#endif
+}
+
 void EnsureSdlVideo() {
   if (g_sdl_up) return;
   if (!OnMainThread()) FatalF("SDL video requested off the main thread");
@@ -867,6 +891,17 @@ void EnsureSdlVideo() {
     g_desktop_density = d;
     g_display_w = g_desktop_w = int(std::lround(float(m->w) * d));
     g_display_h = g_desktop_h = int(std::lround(float(m->h) * d));
+    // macOS keeps a full screen Space below a display's notch: the game
+    // sees the screen below it (16:10 on a MacBook with one), so that its
+    // modes fill the Space instead of fitting the whole panel's aspect into
+    // it with bars. Not when it covers the notch too (a borderless window).
+    if (Game().mac_fullscreen_space) {
+      const double top = MacNotchInsetPoints();
+      if (top > 0) {
+        g_display_h = g_desktop_h = g_desktop_h - int(std::lround(top * d));
+        WarnF("user32: the display has a notch: the screen below it, %dx%d\n", g_desktop_w, g_desktop_h);
+      }
+    }
     // A landscape-only app on a display whose native mode is portrait
     // (phones): modes and screen metrics in the app's orientation, so a
     // mode the game picks from the list is wide like its back buffer.
