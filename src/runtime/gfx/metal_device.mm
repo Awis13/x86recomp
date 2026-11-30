@@ -84,6 +84,7 @@
 #include "smaa_hlsl.h"
 #include "runtime/gfx/metal_new_target.h"
 #include "runtime/gfx/metal_prelude.h"
+#include "runtime/gfx/auto_hdr.h"
 #include "runtime/gfx/output_curve.h"
 #include "runtime/gfx/rcas.h"
 #include "runtime/gfx/reversed_z.h"
@@ -321,6 +322,28 @@ fragment float4 quad_curve_fs(QuadOut in [[stage_in]], texture2d<float> tex [[te
   const float4 c = tex.sample(s, in.uv, level(r[2].x));
   return float4(output_curve(c.rgb, r[2].y, r[2].z), c.a);
 }
+// quad_curve_fs into an EDR target (auto_hdr.h): r[3] auto_hdr's p; r[2].w
+// what is lifted: 0 nothing, 1 what the scene's copy (texture 1) still
+// shows (not the HUD drawn over it), 2 all.
+fragment float4 quad_hdr_fs(QuadOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
+                            texture2d<float> scene [[texture(1)]], sampler s [[sampler(0)]],
+                            constant float4* r [[buffer(0)]]) {
+  const float4 c = tex.sample(s, in.uv, level(r[2].x));
+  float world = r[2].w == 2.0 ? 1.0 : 0.0;
+  if (r[2].w == 1.0) {
+    const float3 d = abs(c.rgb - scene.sample(s, in.uv).rgb);
+    world = 1.0 - smoothstep(2.0 / 255.0, 8.0 / 255.0, max(d.r, max(d.g, d.b)));
+  }
+  return float4(auto_hdr(output_curve(c.rgb, r[2].y, r[2].z), r[3], world), 1.0);
+}
+// Premultiplied perceptual RGBA into an EDR target at SDR white: the
+// overlays are not lifted.
+fragment float4 quad_alpha_hdr_fs(QuadOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
+                                  sampler s [[sampler(0)]], constant float4* r [[buffer(0)]]) {
+  const float4 c = tex.sample(s, in.uv, level(r[2].x));
+  const float3 straight = c.a > 0.0 ? c.rgb / c.a : float3(0.0);
+  return float4(srgb_to_linear(straight) * c.a, c.a);
+}
 // A triangle over the whole target; uv 0..1 from the top left.
 struct TriOut { float4 pos [[position]]; float2 uv; };
 vertex TriOut tri_vs(uint vid [[vertex_id]]) {
@@ -479,6 +502,7 @@ fragment float4 fog_over_fs(TriOut in [[stage_in]], depth2d<float> depth [[textu
 constexpr uint32_t kClearVs = 0x80000001, kClearPs = 0x80000002;
 constexpr uint32_t kQuadVs = 0x80000003, kQuadPs = 0x80000004;
 constexpr uint32_t kQuadCurvePs = 0x80000005;
+constexpr uint32_t kQuadHdrPs = 0x80000006, kQuadAlphaHdrPs = 0x80000007;
 
 class MetalDevice final : public Device {
  public:
@@ -502,6 +526,20 @@ class MetalDevice final : public Device {
       layer_.device = dev_;
       layer_.pixelFormat = MTLPixelFormatBGRA8Unorm;
       layer_.framebufferOnly = YES;
+#if TARGET_OS_OSX
+      // RECOMP_HDR=1: an EDR layer, the frame's highlights lifted into the
+      // screen's headroom on the way to it (auto_hdr.h).
+      hdr_ = ParseAutoHdr();
+      if (hdr_.on) {
+        layer_.pixelFormat = MTLPixelFormatRGBA16Float;
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearDisplayP3);
+        layer_.colorspace = cs;
+        CGColorSpaceRelease(cs);
+        layer_.wantsExtendedDynamicRangeContent = YES;
+        std::fprintf(stderr, "gfx: Auto HDR: peak %.1f, knee %.2f, saturation %.2f\n", hdr_.peak, hdr_.knee,
+                     hdr_.saturation);
+      }
+#endif
 #if TARGET_OS_IOS || TARGET_OS_TV
       // The launcher may have initialized Metal for cache inspection
       // before its final options were applied. Use the documented layer
@@ -549,7 +587,7 @@ class MetalDevice final : public Device {
       MakeSpareChunks(kSlots);
 
       NSError* err = nil;
-      id<MTLLibrary> lib = [dev_ newLibraryWithSource:@((std::string(kOutputCurveMsl) + kInternalMsl + kRcasMsl).c_str())
+      id<MTLLibrary> lib = [dev_ newLibraryWithSource:@((std::string(kOutputCurveMsl) + kAutoHdrMsl + kInternalMsl + kRcasMsl).c_str())
                                                 options:nil
                                                   error:&err];
       if (!lib) FatalF("gfx: the device's own shaders: %s", err.localizedDescription.UTF8String);
@@ -622,7 +660,8 @@ class MetalDevice final : public Device {
                                                     : "bilinear filtering");
       for (auto [sid, name] : {std::pair{kClearVs, "clear_vs"}, {kClearPs, "clear_fs"},
                                {kQuadVs, "quad_vs"}, {kQuadPs, "quad_fs"},
-                               {kQuadCurvePs, "quad_curve_fs"}}) {
+                               {kQuadCurvePs, "quad_curve_fs"}, {kQuadHdrPs, "quad_hdr_fs"},
+                               {kQuadAlphaHdrPs, "quad_alpha_hdr_fs"}}) {
         Shader s;
         s.fn = [lib newFunctionWithName:@(name)];
         shaders_[sid] = s;
@@ -1639,8 +1678,12 @@ class MetalDevice final : public Device {
       // Captured after FirstScene(), for the toast: the encode thread runs
       // later, when a later frame may already have set first_scene_.
       const bool scene = first_scene_;
+      // Auto HDR: the HUD told apart by the scene's copy; without TAA or an
+      // upscaler (off, SMAA: no composite) there is none, and all is lifted.
+      const int hdr_mode = upscaler_ == Upscaler::Off || upscaler_ == Upscaler::Smaa ? 2 : hdr_snap_ ? 1 : 0;
+      hdr_snap_ = false;
       Rec([=, this] {
-        Show(shown, bw, bh, t_present, scene);
+        Show(shown, bw, bh, t_present, scene, hdr_mode);
         if (rec) RecordFrame(rec, shown, bw, bh, rec_mask, rec_frame, t_present);
       });
       // The frame's local lights are over with it (SetRtLights).
@@ -5972,6 +6015,10 @@ void main() {
       });
     }
     FogOver();
+    if (hdr_.on) {
+      hdr_snap_ = true;
+      Rec([=, this] { HdrSnapshot(back); });
+    }
     BindTarget();  // the back buffer itself now
   }
 
@@ -8793,13 +8840,64 @@ void main() {
     [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
   }
 
+  // Auto HDR's peak for this present, within the screen's headroom at the
+  // time.
+  float HdrPeak() const { return std::clamp(edr_smooth_, 1.0f, hdr_.peak); }
+
+  // On the encoding thread: the back buffer's scene as composited, kept
+  // for quad_hdr_fs to tell the HUD drawn over it.
+  void HdrSnapshot(id<MTLTexture> back) {
+    if (!hdr_scene_ || hdr_scene_.width != back.width || hdr_scene_.height != back.height ||
+        hdr_scene_.pixelFormat != back.pixelFormat) {
+      MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:back.pixelFormat
+                                                                                   width:back.width
+                                                                                  height:back.height
+                                                                               mipmapped:NO];
+      td.usage = MTLTextureUsageShaderRead;
+      td.storageMode = MTLStorageModePrivate;
+      hdr_scene_ = [dev_ newTextureWithDescriptor:td];
+    }
+    id<MTLBlitCommandEncoder> bl = [cmd_ blitCommandEncoder];
+    [bl copyFromTexture:back toTexture:hdr_scene_];
+    [bl endEncoding];
+  }
+
+  // DrawQuad of the finished frame into the EDR drawable (auto_hdr.h).
+  void DrawHdrQuad(id<MTLRenderCommandEncoder> e, id<MTLTexture> src, float sw, float sh, const Rect& sr,
+                   float dw, float dh, const Rect& dr, bool linear, const OutputCurve& curve, int mode) {
+    if (mode == 1 && (!hdr_scene_ || hdr_scene_.width != src.width || hdr_scene_.height != src.height)) mode = 0;
+    PipeKey k;
+    std::memset(&k, 0, sizeof k);
+    k.vs = kQuadVs;
+    k.ps = kQuadHdrPs;
+    k.color[0] = uint16_t(MTLPixelFormatRGBA16Float);
+    k.src = k.src_a = uint8_t(MTLBlendFactorOne);
+    k.dst = k.dst_a = uint8_t(MTLBlendFactorZero);
+    k.mask[0] = MTLColorWriteMaskAll;
+    [e setRenderPipelineState:Pipeline(k)];
+    const float r[16] = {float(dr.left) / dw * 2 - 1,  1 - float(dr.top) / dh * 2,
+                         float(dr.right) / dw * 2 - 1, 1 - float(dr.bottom) / dh * 2,
+                         float(sr.left) / sw,          float(sr.top) / sh,
+                         float(sr.right) / sw,         float(sr.bottom) / sh,
+                         0,                            curve.ShaderMode(),
+                         curve.exponent,               float(mode),
+                         HdrPeak(),                    1,
+                         hdr_.knee,                    hdr_.saturation};
+    [e setVertexBytes:r length:sizeof r atIndex:0];
+    [e setFragmentBytes:r length:sizeof r atIndex:0];
+    [e setFragmentTexture:src atIndex:0];
+    [e setFragmentTexture:mode == 1 ? hdr_scene_ : src atIndex:1];
+    [e setFragmentSamplerState:quad_sampler_[linear ? 1 : 0] atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+  }
+
   // Premultiplied RGBA on top of the frame (the achievement toast).
   void DrawAlphaQuad(id<MTLRenderCommandEncoder> e, id<MTLTexture> src, float dw, float dh, const Rect& dr) {
     PipeKey k;
     std::memset(&k, 0, sizeof k);
     k.vs = kQuadVs;
-    k.ps = kQuadPs;
-    k.color[0] = uint16_t(MTLPixelFormatBGRA8Unorm);
+    k.ps = hdr_.on ? kQuadAlphaHdrPs : kQuadPs;
+    k.color[0] = uint16_t(layer_.pixelFormat);
     k.blend = 1;
     k.src = k.src_a = uint8_t(MTLBlendFactorOne);
     k.dst = k.dst_a = uint8_t(MTLBlendFactorOneMinusSourceAlpha);
@@ -8859,8 +8957,10 @@ void main() {
   // while the window cannot be seen.
   // t_present: when the game called Present (CACurrentMediaTime), for the
   // latency from that call to the display (0: not measured).
+  // hdr_mode: Auto HDR's (quad_hdr_fs's r[2].w), -1 the last frame's.
   void Show(__unsafe_unretained id<MTLTexture> front, int bw, int bh, double t_present = 0,
-            bool scene = false) {
+            bool scene = false, int hdr_mode = -1) {
+    if (hdr_mode >= 0) hdr_mode_ = hdr_mode;
     // (The frame log has an "s" line for every image handed here, shown or
     // not: a frame that got no drawable is written as dropped, 0, so that a
     // reader counting them stays in step with the "p" lines when the window
@@ -8904,8 +9004,27 @@ void main() {
     id<MTLRenderCommandEncoder> e = TimedRender(cmd_, rp, "show");
     const Rect r = FitRect(bw, bh, pw, ph);
     const bool same = r.right - r.left == bw && r.bottom - r.top == bh;
-    DrawQuad(e, MTLPixelFormatBGRA8Unorm, front, 0, float(bw), float(bh), {0, 0, bw, bh},
-             float(pw), float(ph), r, !same, output_curve_);
+#if TARGET_OS_OSX
+    if (hdr_.on && edr_presents_-- <= 0) {
+      // The headroom follows the brightness and the screen the window is on.
+      edr_presents_ = 60;
+      NSView* view = (__bridge NSView*)view_;
+      std::atomic<float>* headroom = &edr_headroom_;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        NSScreen* scr = view.window.screen ?: NSScreen.mainScreen;
+        headroom->store(float(scr.maximumExtendedDynamicRangeColorComponentValue), std::memory_order_relaxed);
+      });
+    }
+#endif
+    if (hdr_.on) {
+      // A quarter-second's easing at 60 fps toward the headroom read last.
+      edr_smooth_ += (edr_headroom_.load(std::memory_order_relaxed) - edr_smooth_) * 0.07f;
+      DrawHdrQuad(e, front, float(bw), float(bh), {0, 0, bw, bh}, float(pw), float(ph), r, !same, output_curve_,
+                  hdr_mode_);
+    } else {
+      DrawQuad(e, MTLPixelFormatBGRA8Unorm, front, 0, float(bw), float(bh), {0, 0, bw, bh},
+               float(pw), float(ph), r, !same, output_curve_);
+    }
     int lw = 0, lh = 0;
     SDL_GetWindowSize(window_, &lw, &lh);
     const float scale = lw > 0 ? std::max(1.f, float(pw) / float(lw)) : 1.f;
@@ -9618,6 +9737,19 @@ void main() {
   id<MTLComputePipelineState> taa_pipe_ = nil, rcas_pipe_ = nil;  // EnsureTaa; EnsureSharpen
   float sharpness_ = 0.5f;  // RECOMP_SHARPNESS
   OutputCurve output_curve_;  // RECOMP_OUTPUT_CURVE
+  AutoHdr hdr_;               // RECOMP_HDR
+  // The screen's EDR headroom (1: none), read on the main thread every
+  // second or so, and the presents since; the encoding thread's smoothed
+  // value of it.
+  std::atomic<float> edr_headroom_{1.0f};
+  int edr_presents_ = 0;
+  float edr_smooth_ = 1.0f;
+  // The scene as composited, before the HUD (HdrSnapshot), and whether this
+  // frame has one (the recording thread's); the mode of the last shown
+  // frame (quad_hdr_fs's r[2].w, the encoding thread's).
+  id<MTLTexture> hdr_scene_ = nil;
+  bool hdr_snap_ = false;
+  int hdr_mode_ = 0;
   // The volumetric fog (RtFog), its look, whether a frame has traced it.
   std::unique_ptr<RtFog> fog_;
   RtFogLook fog_look_;
