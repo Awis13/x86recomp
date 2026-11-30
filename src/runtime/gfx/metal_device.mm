@@ -5388,7 +5388,8 @@ class MetalDevice final : public Device {
   // A full-size copy (w x h) of depth buffer `src` at the internal
   // resolution, kept per size, copied once a frame (when first wanted:
   // after the scene). From BeginPassEncoder: no encoder is open.
-  id<MTLTexture> DepthProxy(id<MTLTexture> src, NSUInteger w, NSUInteger h) {
+  id<MTLTexture> DepthProxy(id<MTLTexture> src, NSUInteger w, NSUInteger h, bool skip_copy = false,
+                            bool* skipped_copy = nullptr) {
     std::vector<DepthCopy>& sizes = depth_proxies_[(__bridge void*)src];
     auto px = std::find_if(sizes.begin(), sizes.end(),
                            [&](const DepthCopy& c) { return c.tex.width == w && c.tex.height == h; });
@@ -5403,7 +5404,11 @@ class MetalDevice final : public Device {
     }
     if (px->frame != serial_) {
       px->frame = serial_;
-      CopyDepth(src, px->tex);
+      if (skip_copy) {
+        if (skipped_copy) *skipped_copy = true;
+      } else {
+        CopyDepth(src, px->tex);
+      }
     }
     return px->tex;
   }
@@ -7688,7 +7693,10 @@ void main() {
 
   // Ends the encoders, first running a pending whole-target clear.
   void Settle() {
-    if (!enc_open_ && clear_flags_ && pass_.color[0]) BeginPassEncoder();
+    if (!enc_open_ && clear_flags_ && pass_.color[0]) {
+      const bool depth_only = !(clear_flags_ & 1) && (clear_flags_ & 6) && pass_.depth != nil;
+      BeginPassEncoder(depth_only);
+    }
     EndEncoders();
   }
 
@@ -7729,7 +7737,7 @@ void main() {
     uint32_t tag[2];
   };
 
-  void BeginPassEncoder() {
+  void BeginPassEncoder(bool depth_only_clear = false) {
     if (perf_) pc_.passes++;
     frame_log_counts_.passes++;
     if (blit_open_) Rec([this] {
@@ -7740,14 +7748,14 @@ void main() {
     EnsureFrame();
     // The many lights' light (MlAt): drawn first in this pass where it is
     // on their target and keeps it; else added on its own before it.
-    const bool ml_into = MlInto();
+    const bool ml_into = !depth_only_clear && MlInto();
     if (ml_add_.on && !ml_into) MlAddFlush(pass_.color[0] == ml_add_.target && (clear_flags_ & 1));
     ml_add_.on = false;
     // Opened without the depth buffer where the draw opening it says so
     // (bare_next_: BareDraw) and nothing here needs it (as BareOpens asked);
     // what the pass shows of its signature starts over (PassEnded), a pass
     // on targets never opened bare having none to remember.
-    const bool bare_targets = BareTargets();
+    const bool bare_targets = !depth_only_clear && BareTargets();
     const bool bare = bare_next_ && bare_targets && !(clear_flags_ & 6) && !ml_into;
     pass_bare_ = bare;
     pass_has_depth_ = pass_.depth != nil;
@@ -7777,19 +7785,28 @@ void main() {
     }
     prev_depth_ = now_depth;
     PassDesc pd{};
-    for (int i = 0; i < pass_.targets; i++) {
-      pd.color[i] = pass_.color[i];
-      pd.level[i] = pass_.level[i];
-      if (pass_.ids[i]) {
-        if (Tex* t = FindTex(pass_.ids[i])) t->used = serial_;
+    if (!depth_only_clear) {
+      for (int i = 0; i < pass_.targets; i++) {
+        pd.color[i] = pass_.color[i];
+        pd.level[i] = pass_.level[i];
+        if (pass_.ids[i]) {
+          if (Tex* t = FindTex(pass_.ids[i])) t->used = serial_;
+        }
       }
+      pd.targets = pass_.targets;
     }
-    pd.targets = pass_.targets;
     pd.depth = pass_.depth;
-    if (pass_.proxy) {
+    if (pass_.proxy && !bare) {
       id<MTLTexture> c0 = pass_.color[0];
+      const bool clearing_depth = (clear_flags_ & 2) != 0;
+      bool skipped_copy = false;
       pd.depth = DepthProxy(pass_.depth, std::max<NSUInteger>(1, c0.width >> pass_.level[0]),
-                            std::max<NSUInteger>(1, c0.height >> pass_.level[0]));
+                            std::max<NSUInteger>(1, c0.height >> pass_.level[0]), clearing_depth, &skipped_copy);
+      // CopyDepth also cleared stencil to 0; preserve that when skipping the first-of-frame copy.
+      if (skipped_copy && pass_.stencil && !(clear_flags_ & 4)) {
+        clear_flags_ |= 4;
+        clear_stencil_ = 0;
+      }
     }
     if (bare) pd.depth = nil;
     pd.why = why;
@@ -7846,12 +7863,14 @@ void main() {
       if (labels_) {
         // For GPU traces: the pass's place in the frame, its size and what
         // it loads (L), clears (C) or neither (-): colour, depth.
-        id<MTLTexture> t = pd.color[0];
+        id<MTLTexture> t = pd.targets ? pd.color[0] : pd.depth;
+        const int lv = pd.targets ? pd.level[0] : 0;
         enc_.label = [NSString
             stringWithFormat:@"pass %d %lux%lu x%d fmt %lu %c%c", pass_no_++,
-                             (unsigned long)(t.width >> pd.level[0]),
-                             (unsigned long)(t.height >> pd.level[0]), pd.targets,
-                             (unsigned long)t.pixelFormat, (pd.clear & 1) ? 'C' : 'L',
+                             (unsigned long)(t.width >> lv),
+                             (unsigned long)(t.height >> lv), pd.targets,
+                             (unsigned long)t.pixelFormat,
+                             pd.targets ? ((pd.clear & 1) ? 'C' : 'L') : '-',
                              pd.depth ? ((pd.clear & 2) ? 'C' : 'L') : '-'];
       }
     });
@@ -9150,11 +9169,13 @@ void main() {
     p.current = kNoPass;  // (past kTimedPasses its draws are counted nowhere)
     if (n >= kTimedPasses) return;
     p.current = n;
-    id<MTLTexture> t = pd.color[0];
+    id<MTLTexture> t = pd.targets ? pd.color[0] : pd.depth;
+    const int lv = pd.targets ? pd.level[0] : 0;
     char name[96];
     std::snprintf(name, sizeof name, "%lux%lu x%d fmt %lu %c%c",
-                  (unsigned long)(t.width >> pd.level[0]), (unsigned long)(t.height >> pd.level[0]),
-                  pd.targets, (unsigned long)t.pixelFormat, (pd.clear & 1) ? 'C' : 'L',
+                  (unsigned long)(t.width >> lv), (unsigned long)(t.height >> lv),
+                  pd.targets, (unsigned long)t.pixelFormat,
+                  pd.targets ? ((pd.clear & 1) ? 'C' : 'L') : '-',
                   pd.depth ? ((pd.clear & 2) ? 'C' : 'L') : '-');
     p.names.push_back(name);
     p.draws.resize(p.names.size());
