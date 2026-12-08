@@ -33,6 +33,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/QuartzCore.h>
 #import <MetalFX/MetalFX.h>
+#import <ImageIO/ImageIO.h>
 #if TARGET_OS_OSX
 #import <AppKit/AppKit.h>
 #else
@@ -57,6 +58,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -73,6 +75,7 @@
 #include "runtime/gfx/camera_vote.h"
 #include "runtime/gfx/device.h"
 #include "runtime/gfx/flight_recorder.h"
+#include "runtime/gfx/frame_gen.h"
 #include "runtime/gfx/frame_log.h"
 #include "runtime/gfx/gpu_timer.h"
 #include "runtime/gfx/matrix4.h"
@@ -346,13 +349,325 @@ fragment DepthOut depth_copy_fs(TriOut in [[stage_in]], depth2d<float> src [[tex
 struct MotionOut { float2 mv [[color(0)]]; float d [[depth(any)]]; };
 fragment MotionOut motion_fs(TriOut in [[stage_in]], depth2d<float> depth [[texture(0)]],
                              constant float4x4& m [[buffer(0)]]) {
-  float d = depth.read(uint2(in.pos.xy));
+  // (By uv: the output may be smaller than the depth, frame generation's.)
+  const uint2 dsize = uint2(depth.get_width(), depth.get_height());
+  float d = depth.read(min(uint2(in.uv * float2(dsize)), dsize - 1));
   float4 prev = m * float4(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0, d, 1.0);
   float2 p = prev.xy / prev.w;
   MotionOut o;
   o.mv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5) - in.uv;
   o.d = d;
   return o;
+}
+
+// Frame generation (frame_gen.h): the made frame with the presented
+// frame's HUD over it. `scene` is the presented frame as the composite
+// left it (before the HUD), `shown` the same frame finished: where the
+// HUD's draws changed a pixel, the finished frame's; elsewhere the made
+// one's. (Exact: both are the same 8-bit texels where nothing drew.)
+// `tex` at uv filtered with Catmull-Rom (9 bilinear taps): sharper than
+// bilinear when filtering a smaller frame up.
+static half3 FgCatmullRom(texture2d<half, access::sample> tex, float2 uv) {
+  constexpr sampler sm(filter::linear, address::clamp_to_edge);
+  const float2 size = float2(tex.get_width(), tex.get_height());
+  const float2 pos = uv * size;
+  const float2 c1 = floor(pos - 0.5) + 0.5;
+  const float2 f = pos - c1;
+  const float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  const float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  const float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  const float2 w3 = f * f * (-0.5 + 0.5 * f);
+  const float2 w12 = w1 + w2;
+  const float2 t0 = (c1 - 1.0) / size, t3 = (c1 + 2.0) / size, t12 = (c1 + w2 / w12) / size;
+  float3 r = 0;
+  r += float3(tex.sample(sm, float2(t0.x, t0.y)).rgb) * w0.x * w0.y;
+  r += float3(tex.sample(sm, float2(t12.x, t0.y)).rgb) * w12.x * w0.y;
+  r += float3(tex.sample(sm, float2(t3.x, t0.y)).rgb) * w3.x * w0.y;
+  r += float3(tex.sample(sm, float2(t0.x, t12.y)).rgb) * w0.x * w12.y;
+  r += float3(tex.sample(sm, float2(t12.x, t12.y)).rgb) * w12.x * w12.y;
+  r += float3(tex.sample(sm, float2(t3.x, t12.y)).rgb) * w3.x * w12.y;
+  r += float3(tex.sample(sm, float2(t0.x, t3.y)).rgb) * w0.x * w3.y;
+  r += float3(tex.sample(sm, float2(t12.x, t3.y)).rgb) * w12.x * w3.y;
+  r += float3(tex.sample(sm, float2(t3.x, t3.y)).rgb) * w3.x * w3.y;
+  return half3(saturate(r));
+}
+
+// (`made` may be smaller, RECOMP_FRAMEGEN_SCALE: filtered up.)
+kernel void fg_compose_cs(texture2d<half, access::sample> made [[texture(0)]],
+                          texture2d<half, access::read> scene [[texture(1)]],
+                          texture2d<half, access::read> shown [[texture(2)]],
+                          texture2d<half, access::write> out [[texture(3)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= out.get_width() || gid.y >= out.get_height()) return;
+  constexpr sampler sm(filter::linear, address::clamp_to_edge);
+  const half3 s = scene.read(gid).rgb, f = shown.read(gid).rgb;
+  if (any(s != f)) {
+    out.write(half4(f, 1.0h), gid);
+    return;
+  }
+  const float2 uv = (float2(gid) + 0.5) / float2(out.get_width(), out.get_height());
+  out.write(half4(made.get_width() == out.get_width() ? made.read(gid).rgb : FgCatmullRom(made, uv), 1.0h), gid);
+}
+// Frame generation's view of the HUD alone (RECOMP_FRAMEGEN_DEBUG=hud):
+// the made frame darkened where the presented frame's HUD is taken.
+kernel void fg_hud_debug_cs(texture2d<half, access::sample> made [[texture(0)]],
+                            texture2d<half, access::read> scene [[texture(1)]],
+                            texture2d<half, access::read> shown [[texture(2)]],
+                            texture2d<half, access::write> out [[texture(3)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= out.get_width() || gid.y >= out.get_height()) return;
+  constexpr sampler sm(filter::linear, address::clamp_to_edge);
+  const half3 s = scene.read(gid).rgb, f = shown.read(gid).rgb;
+  const half3 m = made.sample(sm, (float2(gid) + 0.5) / float2(out.get_width(), out.get_height())).rgb;
+  out.write(half4(any(s != f) ? half3(1.0h, 0.0h, 1.0h) * 0.5h + f * 0.5h : m, 1.0h), gid);
+}
+
+// Frame generation's motion (FgRefine). motion_fs's is the camera's: right
+// for all that stands still. What moves on its own (a car the camera
+// follows, people walking, a weapon in the hands) gets its motion from
+// the two frames' colors instead: blocks of 16x16 pixels matched between
+// this frame and the last at a quarter of the size, then every 2x2 pixels
+// given the camera's motion or a nearby block's, whichever matches there.
+// Motion as motion_fs's: the uv in the last frame minus the uv in this one.
+kernel void fg_luma_cs(texture2d<half, access::sample> src [[texture(0)]],
+                       texture2d<half, access::write> dst [[texture(1)]],
+                       constant uint& from_luma [[buffer(0)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+  constexpr sampler s(filter::linear, address::clamp_to_edge);
+  // (Half the size: the 2x2 texels' mean.)
+  const half4 c = src.sample(s, (float2(gid) + 0.5) / float2(dst.get_width(), dst.get_height()));
+  dst.write(half4(from_luma ? c.r : dot(c.rgb, half3(0.299h, 0.587h, 0.114h))), gid);
+}
+
+// Frame generation's scene at its own size (RECOMP_FRAMEGEN_SCALE): the
+// back buffer filtered down.
+kernel void fg_down_cs(texture2d<half, access::sample> src [[texture(0)]],
+                       texture2d<half, access::write> dst [[texture(1)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+  constexpr sampler s(filter::linear, address::clamp_to_edge);
+  const float2 inv = 1.0 / float2(dst.get_width(), dst.get_height());
+  const float2 uv = (float2(gid) + 0.5) * inv;
+  // (Four taps a quarter of a texel out: a box over the source's texels.)
+  const float2 o = 0.25 * inv;
+  const half4 c = src.sample(s, uv + float2(-o.x, -o.y)) + src.sample(s, uv + float2(o.x, -o.y)) +
+                  src.sample(s, uv + float2(-o.x, o.y)) + src.sample(s, uv + float2(o.x, o.y));
+  dst.write(half4(c.rgb * 0.25h, 1.0h), gid);
+}
+
+struct FgBlockArgs {
+  float2 q;    // the quarter-size luma's size
+  float2 h;    // the half-size luma's
+  uint2 n;     // blocks (4x4 quarter-size texels each)
+  uint last;   // `last` holds the last frame's blocks
+  float noise; // a texel's difference that is only resampling's
+};
+
+// Differences over a block's 6x6 quarter-size texels (its 4x4 and a texel
+// around them) between this frame (cur) and the last one moved by mv.
+static float FgSadQ(texture2d<half, access::sample> prev, sampler s, thread const half* cur, float2 base,
+                    float2 inv, float2 mv) {
+  float sad = 0;
+  for (int y = 0; y < 6; y++)
+    for (int x = 0; x < 6; x++)
+      sad += abs(float(cur[y * 6 + x]) - float(prev.sample(s, base + float2(x, y) * inv + mv).r));
+  return sad;
+}
+// The same over a block's 8x8 half-size texels.
+static float FgSadH(texture2d<half, access::sample> prev, sampler s, thread const half* cur, float2 base,
+                    float2 inv, float2 mv) {
+  float sad = 0;
+  for (int y = 0; y < 8; y++)
+    for (int x = 0; x < 8; x++)
+      sad += abs(float(cur[y * 8 + x]) - float(prev.sample(s, base + float2(x, y) * inv + mv).r));
+  return sad;
+}
+
+// A block's motion: the camera's at its center unless one found around no
+// motion on screen (±16 pixels), around the camera's (±8) or around the
+// block's last motion (±4) matches clearly better; that one then refined
+// at half the size to a pixel. out: rg the motion, b 1 where it is the
+// block's own (0: the camera's).
+kernel void fg_block_cs(texture2d<half, access::sample> qcur [[texture(0)]],
+                        texture2d<half, access::sample> qprev [[texture(1)]],
+                        texture2d<half, access::sample> hcur [[texture(2)]],
+                        texture2d<half, access::sample> hprev [[texture(3)]],
+                        texture2d<float, access::sample> cam [[texture(4)]],
+                        texture2d<half, access::read> last [[texture(5)]],
+                        texture2d<half, access::write> out [[texture(6)]],
+                        constant FgBlockArgs& a [[buffer(0)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= a.n.x || gid.y >= a.n.y) return;
+  constexpr sampler s(filter::linear, address::clamp_to_edge);
+  const float2 iq = 1.0 / a.q;
+  const float2 base = (float2(gid * 4) - 0.5) * iq;
+  half cur[36];
+  for (int y = 0; y < 6; y++)
+    for (int x = 0; x < 6; x++) cur[y * 6 + x] = qcur.sample(s, base + float2(x, y) * iq).r;
+  const float2 cmv = cam.sample(s, (float2(gid * 4) + 2.0) * iq).xy;
+  const float c_cam = FgSadQ(qprev, s, cur, base, iq, cmv);
+  float best = c_cam;
+  float2 bmv = cmv;
+  for (int y = -4; y <= 4; y++)
+    for (int x = -4; x <= 4; x++) {
+      const float2 mv = float2(x, y) * iq;
+      const float c = FgSadQ(qprev, s, cur, base, iq, mv);
+      if (c < best) {
+        best = c;
+        bmv = mv;
+      }
+    }
+  for (int y = -2; y <= 2; y++)
+    for (int x = -2; x <= 2; x++) {
+      if (x == 0 && y == 0) continue;
+      const float2 mv = cmv + float2(x, y) * iq;
+      const float c = FgSadQ(qprev, s, cur, base, iq, mv);
+      if (c < best) {
+        best = c;
+        bmv = mv;
+      }
+    }
+  if (a.last) {
+    const half4 l = last.read(gid);
+    if (l.b > 0.5h)
+      for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+          const float2 mv = float2(l.xy) + float2(x, y) * iq;
+          const float c = FgSadQ(qprev, s, cur, base, iq, mv);
+          if (c < best) {
+            best = c;
+            bmv = mv;
+          }
+        }
+  }
+  const bool own = best < c_cam * 0.75 - 36.0 * a.noise;
+  if (own) {
+    const float2 ih = 1.0 / a.h;
+    const float2 hb = (float2(gid * 8) + 0.5) * ih;
+    half hc[64];
+    for (int y = 0; y < 8; y++)
+      for (int x = 0; x < 8; x++) hc[y * 8 + x] = hcur.sample(s, hb + float2(x, y) * ih).r;
+    float hbest = INFINITY;
+    float2 hmv = bmv;
+    for (int y = -2; y <= 2; y++)
+      for (int x = -2; x <= 2; x++) {
+        const float2 mv = bmv + float2(x, y) * 0.5 * ih;
+        const float c = FgSadH(hprev, s, hc, hb, ih, mv);
+        if (c < hbest) {
+          hbest = c;
+          hmv = mv;
+        }
+      }
+    bmv = hmv;
+  }
+  out.write(half4(half2(bmv), own ? 1.0h : 0.0h, 0.0h), gid);
+}
+
+// RECOMP_FRAMEGEN_EVAL (FgEval): a row's squared differences from the
+// frame between (truth): of the frame made with FgRefine's motion, of the
+// one made with the camera's, of the two frames' mean and of the earlier
+// frame repeated; all pixels (x) and those where the earlier frame differs
+// from the truth (y: where motion matters), then their count (z.x).
+kernel void fg_eval_cs(texture2d<half, access::read> truth [[texture(0)]],
+                       texture2d<half, access::read> made [[texture(1)]],
+                       texture2d<half, access::read> made_cam [[texture(2)]],
+                       texture2d<half, access::read> prev [[texture(3)]],
+                       texture2d<half, access::read> cur [[texture(4)]],
+                       texture2d<float, access::read> mref [[texture(5)]],
+                       texture2d<float, access::read> mcam [[texture(6)]],
+                       device float4* rows [[buffer(0)]],
+                       uint y [[thread_position_in_grid]]) {
+  if (y >= truth.get_height()) return;
+  float4 all = 0, moving = 0, own = 0;
+  float n = 0, n_own = 0;
+  const float2 msize = float2(mref.get_width(), mref.get_height());
+  const float2 to_m = msize / float2(truth.get_width(), truth.get_height());
+  for (uint x = 0; x < truth.get_width(); x++) {
+    const uint2 p = uint2(x, y);
+    const uint2 mp = min(uint2(float2(p) * to_m), uint2(msize) - 1);
+    const bool own_motion = length((mref.read(mp).xy - mcam.read(mp).xy) * msize) > 1.0;
+    const float3 t = float3(truth.read(p).rgb), pv = float3(prev.read(p).rgb);
+    const float3 a = float3(made.read(p).rgb) - t, b = float3(made_cam.read(p).rgb) - t;
+    const float3 c = (pv + float3(cur.read(p).rgb)) * 0.5 - t, d = pv - t;
+    const float4 e = float4(dot(a, a), dot(b, b), dot(c, c), dot(d, d));
+    all += e;
+    if (abs(dot(d, float3(0.299, 0.587, 0.114))) > 0.04) {
+      moving += e;
+      n += 1;
+    }
+    if (own_motion) {
+      own += e;
+      n_own += 1;
+    }
+  }
+  rows[y * 4] = all;
+  rows[y * 4 + 1] = moving;
+  rows[y * 4 + 2] = own;
+  rows[y * 4 + 3] = float4(n, n_own, 0, 0);
+}
+
+struct FgPickArgs {
+  float2 m;     // the motion's size
+  float2 h;     // the half-size luma's
+  float2 q;     // the quarter-size luma's
+  uint2 n;      // blocks
+  float noise;
+};
+
+static float FgSad3(texture2d<half, access::sample> prev, sampler s, thread const half* cur, float2 uv,
+                    float2 inv, float2 mv) {
+  float sad = 0;
+  for (int k = 0; k < 9; k++)
+    sad += abs(float(cur[k]) - float(prev.sample(s, uv + float2(k % 3 - 1, k / 3 - 1) * inv + mv).r));
+  return sad;
+}
+
+// Every 2x2 pixels' motion: the camera's (each pixel's own), or that of
+// one of the 4 nearest blocks with motion of their own where it matches
+// 3x3 half-size texels around them clearly better.
+kernel void fg_pick_cs(texture2d<float, access::read> cam [[texture(0)]],
+                       texture2d<half, access::read> blocks [[texture(1)]],
+                       texture2d<half, access::sample> hcur [[texture(2)]],
+                       texture2d<half, access::sample> hprev [[texture(3)]],
+                       texture2d<float, access::write> out [[texture(4)]],
+                       constant FgPickArgs& a [[buffer(0)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+  const uint2 size = uint2(a.m);
+  const uint2 p0 = gid * 2;
+  if (p0.x >= size.x || p0.y >= size.y) return;
+  float2 cm[4];
+  for (int i = 0; i < 4; i++) cm[i] = cam.read(min(p0 + uint2(i & 1, i >> 1), size - 1)).xy;
+  const float2 uv = (float2(p0) + 1.0) / a.m;
+  const float2 bf = uv * a.q * 0.25 - 0.5;
+  half4 bl[4];
+  bool any_own = false;
+  for (int j = 0; j < 4; j++) {
+    const int2 b = clamp(int2(floor(bf)) + int2(j & 1, j >> 1), int2(0), int2(a.n) - 1);
+    bl[j] = blocks.read(uint2(b));
+    any_own = any_own || bl[j].b > 0.5h;
+  }
+  int pick = -1;
+  if (any_own) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    const float2 ih = 1.0 / a.h;
+    half c[9];
+    for (int k = 0; k < 9; k++) c[k] = hcur.sample(s, uv + float2(k % 3 - 1, k / 3 - 1) * ih).r;
+    const float c_cam = FgSad3(hprev, s, c, uv, ih, (cm[0] + cm[1] + cm[2] + cm[3]) * 0.25);
+    float best = c_cam * 0.8 - 9.0 * a.noise;
+    for (int j = 0; j < 4; j++) {
+      if (bl[j].b < 0.5h) continue;
+      const float cost = FgSad3(hprev, s, c, uv, ih, float2(bl[j].xy));
+      if (cost < best) {
+        best = cost;
+        pick = j;
+      }
+    }
+  }
+  for (int i = 0; i < 4; i++) {
+    const uint2 p = p0 + uint2(i & 1, i >> 1);
+    if (p.x < size.x && p.y < size.y) out.write(float4(pick < 0 ? cm[i] : float2(bl[pick].xy), 0, 0), p);
+  }
 }
 
 // Temporal antialiasing (RECOMP_UPSCALER=taa), one pass at the back
@@ -480,6 +795,34 @@ constexpr uint32_t kClearVs = 0x80000001, kClearPs = 0x80000002;
 constexpr uint32_t kQuadVs = 0x80000003, kQuadPs = 0x80000004;
 constexpr uint32_t kQuadCurvePs = 0x80000005;
 
+// What Show is handed for a presented frame: whether to make a frame
+// before it, and the interpolator's inputs (unretained: held by the
+// device, an old one by Keep when made anew).
+struct FgShow {
+  bool on = false;    // frame generation's pacing
+  bool make = false;  // a frame made before this one
+  bool reset = false;
+  float dt = 0;
+  FrameGenCamera cam;
+  bool reversed = false;
+  bool matrices = false;
+  float view[16] = {}, proj[16] = {};  // column-major (simd), where matrices
+  float mv_scale[2] = {};
+  __unsafe_unretained id interp = nil;  // id<MTLFXFrameInterpolator>
+  __unsafe_unretained id<MTLTexture> cur = nil, prev = nil, depth = nil, motion = nil, out = nil,
+                                     composed = nil;
+  __unsafe_unretained id<MTLComputePipelineState> compose = nil;
+  // The presenting ring (FgPresenterMain): the made and the real frame of
+  // a presented one, copied there for the presenting thread.
+  bool ring = false;
+  __unsafe_unretained id<MTLTexture> ring_made[3] = {}, ring_real[3] = {};
+  __unsafe_unretained id<MTLTexture> hudref = nil;  // the scene before the HUD at the back buffer's size
+  // RECOMP_FRAMEGEN_DUMP_AB: the same frame made from the camera's motion.
+  __unsafe_unretained id interp_ab = nil;
+  __unsafe_unretained id<MTLTexture> motion_cam = nil, out_ab = nil;
+};
+static_assert(std::is_trivially_copyable_v<FgShow>);
+
 class MetalDevice final : public Device {
  public:
   explicit MetalDevice(SDL_Window* w) : window_(w) {}
@@ -525,23 +868,76 @@ class MetalDevice final : public Device {
       if (@available(iOS 16.4, tvOS 16.4, *)) bc_ = dev_.supportsBCTextureCompression;
       if (!bc_) WarnF("gfx: no BC sampling on this GPU: DXT decoded on upload\n");
 #endif
+      // RECOMP_FRAMEGEN=metalfx: a frame made between every two the game
+      // presents (frame_gen.h), with MetalFX's frame interpolator, where the
+      // GPU and system have it (macOS 26+). Its frames are paced by the
+      // display: vsync on (ResetSwapChain), the game held to half the
+      // refresh rate (PresentRateLimit), a frame's slot freed when the
+      // display shows it (RECOMP_PACE_PRESENT, unless set to 0) and 3
+      // frames in flight (unless RECOMP_FRAMES_IN_FLIGHT says otherwise).
+      // RECOMP_FRAMEGEN_DEBUG=hud: the HUD the made frames take from the
+      // presented ones tinted; =made: only the made frames shown (each
+      // twice), for judging them.
+      // (metalfx-full: the frames made at the back buffer's size, as
+      // RECOMP_FRAMEGEN_SCALE=1.)
+      bool fg_full = false;
+      if (const char* e = std::getenv("RECOMP_FRAMEGEN");
+          e && (!std::strcmp(e, "metalfx") || !std::strcmp(e, "1") || !std::strcmp(e, "on") ||
+                (fg_full = !std::strcmp(e, "metalfx-full")))) {
+        std::string why;
+        if (FrameGenSupported(&why))
+          fg_on_ = true;
+        else
+          WarnF("gfx: frame generation off: %s\n", why.c_str());
+      }
+      if (fg_full) fg_scale_ = 1.0f;
+      if (const char* e = std::getenv("RECOMP_FRAMEGEN_DEBUG"))
+        fg_debug_ = !std::strcmp(e, "hud") ? 1 : !std::strcmp(e, "made") ? 2 : 0;
+      if (const char* e = std::getenv("RECOMP_FRAMEGEN_MATRICES")) fg_matrices_ = *e == '1';
+      // RECOMP_FRAMEGEN_SCALE=0.5..1: frames made at that much of the back
+      // buffer's size and filtered up (the HUD over them at full size);
+      // auto (default): at most kFgAutoPixels.
+      if (const char* e = std::getenv("RECOMP_FRAMEGEN_SCALE"); e && *e && std::strcmp(e, "auto"))
+        fg_scale_ = std::clamp(float(std::atof(e)), 0.25f, 1.0f);
+      // RECOMP_FRAMEGEN_REFINE=0: the camera's motion alone (FgRefine off).
+      if (const char* e = std::getenv("RECOMP_FRAMEGEN_REFINE")) fg_refine_ = *e != '0';
+      // RECOMP_FRAMEGEN_DUMP=<folder>: every RECOMP_FRAMEGEN_DUMP_EVERY'th
+      // (default 60th) made frame written there as PNGs with its inputs
+      // (FgDump), for judging the interpolation.
+      if (const char* e = std::getenv("RECOMP_FRAMEGEN_DUMP"); e && *e) fg_dump_dir_ = e;
+      // RECOMP_FRAMEGEN_EVAL=1: frame generation judged instead of shown
+      // (FgEval): the game at the display's rate, every frame made again
+      // from the frames around it and compared with it.
+      if (const char* e = std::getenv("RECOMP_FRAMEGEN_EVAL")) fg_eval_ = *e == '1';
+      // RECOMP_FRAMEGEN_DUMP_AB=1: every frame made a second time from the
+      // camera's motion alone (FgRefine's comparison), dumped as _g_made_cam.
+      if (const char* e = std::getenv("RECOMP_FRAMEGEN_DUMP_AB")) fg_ab_ = *e == '1' && !fg_dump_dir_.empty();
+      if (fg_eval_) fg_ab_ = true;
+      if (const char* e = std::getenv("RECOMP_FRAMEGEN_DUMP_EVERY")) fg_dump_every_ = std::max(1, std::atoi(e));
       // RECOMP_DISPLAY_LINK=1 (macOS 14+); off by default: with variable
       // refresh, frames presented as soon as they are done (nextDrawable)
       // played smoother than snapped to the link's refreshes, which showed
-      // as constant spikes at 70-100 fps. Not for hidden windows.
+      // as constant spikes at 70-100 fps. Not for hidden windows, nor with
+      // frame generation (two drawables a frame, paced by the layer).
       {
         const char* e = std::getenv("RECOMP_DISPLAY_LINK");
         const char* hidden = std::getenv("GTAIV_HIDDEN");
-        if (e && *e == '1' && !(hidden && *hidden == '1')) StartDisplayLink();
+        if (e && *e == '1' && !(hidden && *hidden == '1')) {
+          if (fg_on_)
+            std::fprintf(stderr, "gfx: RECOMP_DISPLAY_LINK left off: frame generation paces by the layer\n");
+          else
+            StartDisplayLink();
+        }
       }
       // RECOMP_FRAMES_IN_FLIGHT=1..kSlots: how many frames the CPU may
       // record ahead of the GPU (kSlots by default). Fewer: less latency
       // between input and picture, more: more overlap.
       const char* pp = std::getenv("RECOMP_PACE_PRESENT");
-      pace_present_ = pp && *pp == '1';
-      int in_flight = kSlots;
+      pace_present_ = pp ? *pp == '1' : fg_on_;
+      int in_flight = fg_on_ ? 3 : kSlots;
       if (const char* e = std::getenv("RECOMP_FRAMES_IN_FLIGHT"))
         in_flight = std::clamp(std::atoi(e), 1, int(kSlots));
+      if (fg_on_) std::fprintf(stderr, "gfx: frame generation: %d frames in flight\n", in_flight);
       frames_free_ = dispatch_semaphore_create(in_flight);
       // One arena chunk per frame slot, made ahead: a slot's first frame
       // takes one, and EndFrame makes another for a slot that fills past 3/4
@@ -613,6 +1009,14 @@ class MetalDevice final : public Device {
       if (const char* r = std::getenv("RECOMP_RENDER_SCALE"))
         render_scale_ = std::clamp(float(std::atof(r)), 0.25f, 1.0f);
       if (upscaler_ == Upscaler::Smaa || upscaler_ == Upscaler::Taa) render_scale_ = 1.0f;  // antialiasing only
+      // Frame generation interpolates the scene before the HUD: it needs
+      // the composite. Without anti-aliasing, the scene is composited at
+      // the back buffer's size as it is (Bilinear at 1); SMAA filters the
+      // composite instead of the finished frame (CompositeMode).
+      if (fg_on_ && upscaler_ == Upscaler::Off) {
+        upscaler_ = Upscaler::Bilinear;
+        render_scale_ = 1.0f;
+      }
       if (upscaler_ != Upscaler::Off)
         std::fprintf(stderr, "gfx: scene at %.2f of the back buffer, then %s\n", render_scale_,
                      upscaler_ == Upscaler::MetalFX ? "MetalFX (temporal)"
@@ -620,6 +1024,19 @@ class MetalDevice final : public Device {
                      : upscaler_ == Upscaler::Taa   ? "TAA"
                      : upscaler_ == Upscaler::Smaa  ? "SMAA 1x"
                                                     : "bilinear filtering");
+      if (fg_on_)
+        std::fprintf(stderr,
+                     "gfx: frame generation: MetalFX frame interpolation, one frame made between every two (%s%s)\n",
+                     fg_debug_ == 1 ? "the HUD's pixels tinted" : fg_debug_ == 2 ? "only the made frames shown" : "2x",
+                     fg_matrices_ ? ", with the camera's matrices" : "");
+      if (fg_on_) {
+        // (Half the display's refresh: the game's frames, each followed by
+        // a made one. RECOMP_FRAMEGEN_LIMIT=fps: another.)
+        fg_rate_limit_ = (fg_eval_ ? 1.0 : 0.5) / MinFrameDuration();
+        if (const char* e = std::getenv("RECOMP_FRAMEGEN_LIMIT")) fg_rate_limit_ = std::max(0.0, std::atof(e));
+        std::fprintf(stderr, "gfx: frame generation: the game held to %.1f fps, %.0f shown\n", fg_rate_limit_,
+                     2.0 * fg_rate_limit_);
+      }
       for (auto [sid, name] : {std::pair{kClearVs, "clear_vs"}, {kClearPs, "clear_fs"},
                                {kQuadVs, "quad_vs"}, {kQuadPs, "quad_fs"},
                                {kQuadCurvePs, "quad_curve_fs"}}) {
@@ -777,6 +1194,7 @@ class MetalDevice final : public Device {
     if (archive_) archive_->Close(2.0);
     step("the pipeline archive");
     StopDisplayLink();
+    StopFgPresenter();
     if (view_) SDL_Metal_DestroyView(view_);
   }
 
@@ -1131,6 +1549,10 @@ class MetalDevice final : public Device {
       front_ = NewTexture(MTLTextureType2D, MTLPixelFormatBGRA8Unorm, w, h, 1, true, false, extra);
       bb_w_ = w;
       bb_h_ = h;
+      // (Frame generation shows two frames a presented one, a refresh
+      // each: always with vsync.)
+      if (fg_on_ && !vsync) std::fprintf(stderr, "gfx: vsync on for frame generation\n");
+      vsync = vsync || fg_on_;
 #if TARGET_OS_OSX
       Rec([this, vsync] { layer_.displaySyncEnabled = vsync; });
 #endif
@@ -1473,7 +1895,13 @@ class MetalDevice final : public Device {
     __unsafe_unretained id<MTLTexture> front = front_;
     const int bw = bb_w_, bh = bb_h_;
     const bool scene = first_scene_;
-    Rec([=, this] { Show(front, bw, bh, 0, scene); });
+    // (Frame generation: through its presenting thread too, nothing made.)
+    FgShow fg;
+    if (fg_on_) {
+      fg.on = true;
+      FgRing(front.width, front.height, &fg);
+    }
+    Rec([=, this] { Show(front, bw, bh, 0, scene, fg); });
     EndFrame();
   }
 
@@ -1626,7 +2054,7 @@ class MetalDevice final : public Device {
       Settle();
       EnsureFrame();
       RtEndFrame(true);
-      const bool smaa = upscaler_ == Upscaler::Smaa;
+      const bool smaa = upscaler_ == Upscaler::Smaa && !fg_on_;
       if (smaa) SmaaFrame();
       __unsafe_unretained id<MTLTexture> back = backbuffer_, front = front_;
       const int bw = bb_w_, bh = bb_h_;
@@ -1639,14 +2067,16 @@ class MetalDevice final : public Device {
       // Captured after FirstScene(), for the toast: the encode thread runs
       // later, when a later frame may already have set first_scene_.
       const bool scene = first_scene_;
+      const FgShow fg = fg_on_ ? FgPlan(shown, t_present) : FgShow{};
       Rec([=, this] {
-        Show(shown, bw, bh, t_present, scene);
+        Show(shown, bw, bh, t_present, scene, fg);
         if (rec) RecordFrame(rec, shown, bw, bh, rec_mask, rec_frame, t_present);
       });
       // The frame's local lights are over with it (SetRtLights).
       RtLightsPresent(rt_lights_, rt_ != nullptr, [this](auto f) { Rec(f); });
       if (!smaa) std::swap(backbuffer_, front_);
       presented_ = true;
+      if (fg_on_) FgReport();
       if (frame_log_) FrameLogPresent();
       if (perf_) {
         pc_.frames++;
@@ -2950,8 +3380,10 @@ class MetalDevice final : public Device {
     // the first.
     const int pm = vs.position_matrix;
     const float(*matrix)[4] = pm >= 0 && pm <= 252 && d.vs_float ? d.vs_float + pm : nullptr;
-    jitter_draw_ = Temporal() && pass_.scene && !pass_.low && MetalJitteredDraw(rs_[7], rs_[14], count, matrix);
-    if (jitter_draw_ && rs_[14] && count > 4 && !have_vp_ && d.vs_float) {
+    const bool scene_draw =
+        WantsCamera() && pass_.scene && !pass_.low && MetalJitteredDraw(rs_[7], rs_[14], count, matrix);
+    jitter_draw_ = scene_draw && Temporal();
+    if (scene_draw && rs_[14] && count > 4 && !have_vp_ && d.vs_float) {
       if (cam_vote_.Offer(d.vs_float + (rt_world_ >= 0 ? rt_world_ : 0), matrix ? matrix : d.vs_float + 8)) TakeCamera();
       if (!scene_depth_) scene_depth_ = pass_.depth;
     }
@@ -3178,6 +3610,15 @@ class MetalDevice final : public Device {
   // The scene at the back buffer's size, its composite the back buffer
   // itself (TAA's, the denoiser's).
   bool FullSizeScene() const { return upscaler_ == Upscaler::Taa || upscaler_ == Upscaler::Denoise; }
+  // The scene is drawn to its own buffers and composited into the back
+  // buffer (Composite) before the HUD: every upscaler but SMAA on the
+  // finished frame (SMAA without frame generation).
+  bool CompositeMode() const {
+    return upscaler_ != Upscaler::Off && (upscaler_ != Upscaler::Smaa || fg_on_);
+  }
+  // The scene's draws give the frame's camera (CameraVote): for the
+  // temporal upscalers and frame generation.
+  bool WantsCamera() const { return Temporal() || fg_on_; }
 
   // A depth buffer of format `pf` stores 1 - d (reversed_z.h): float ones,
   // unless RECOMP_REVERSED_Z=0.
@@ -3196,7 +3637,7 @@ class MetalDevice final : public Device {
     TargetSizing s;
     // SMAA works on the finished frame (Present): the scene is drawn as
     // with no upscaler.
-    s.internal = upscaler_ != Upscaler::Off && upscaler_ != Upscaler::Smaa;
+    s.internal = CompositeMode();
     s.taa = upscaler_ == Upscaler::Taa;
     s.bb_w = bb_w_;
     s.bb_h = bb_h_;
@@ -3306,7 +3747,7 @@ class MetalDevice final : public Device {
   // Whether the frame has a camera now: the vote's, else (needed before
   // two draws agreed) its likeliest candidate, unconfirmed.
   bool HaveCamera() {
-    if (!have_vp_ && Temporal() && cam_vote_.Settle() != CameraVote::State::None) TakeCamera();
+    if (!have_vp_ && WantsCamera() && cam_vote_.Settle() != CameraVote::State::None) TakeCamera();
     return have_vp_;
   }
 
@@ -5416,6 +5857,13 @@ class MetalDevice final : public Device {
   // With `reversed`, mf takes the depth as stored (1 - d, reversed_z.h):
   // R * m, R taking (x, y, 1 - d, 1) to (x, y, d, 1).
   bool CameraMotion(float mf[16], bool reversed) {
+    const bool reset = fx_reset_ || MotionMatrix(mf, reversed);
+    fx_reset_ = false;
+    return reset;
+  }
+  // CameraMotion's matrix, and whether there is no history to move from:
+  // no last camera, or a cut from it.
+  bool MotionMatrix(float mf[16], bool reversed) {
     double inv[16], m[16];
     const bool moved = have_prev_ && Invert4(vp_cur_, inv);
     if (moved) Mul4(inv, vp_prev_, m);
@@ -5430,9 +5878,7 @@ class MetalDevice final : public Device {
       const double d = std::clamp(20.0, n * 2.0, f * 0.5);
       cut_z = f / (f - n) * (1.0 - n / d);
     }
-    const bool reset = fx_reset_ || !have_prev_ || (moved && CameraCut(m, cut_z));
-    fx_reset_ = false;
-    return reset;
+    return !have_prev_ || (moved && CameraCut(m, cut_z));
   }
 
   // TAA's pipeline, the composite's copy it reads and its history (two),
@@ -5972,6 +6418,7 @@ void main() {
       });
     }
     FogOver();
+    if (fg_on_) FgCapture();
     BindTarget();  // the back buffer itself now
   }
 
@@ -7435,8 +7882,7 @@ void main() {
     int w = 0, h = 0;
     id<MTLTexture> c0 = Target({current_color_, current_level_}, &w, &h, &t0);
     if (!c0) c0 = backbuffer_, w = bb_w_, h = bb_h_, t0 = nullptr;
-    if (!t0 && c0 == backbuffer_ && upscaler_ != Upscaler::Off && upscaler_ != Upscaler::Smaa &&
-        frame_scene_ && !composited_) {
+    if (!t0 && c0 == backbuffer_ && CompositeMode() && frame_scene_ && !composited_) {
       // The frame's first drawing to the back buffer after its scene: the
       // composite, at the internal resolution, upscaled when done. TAA's
       // is the back buffer itself, resolved in place when done.
@@ -8779,7 +9225,14 @@ void main() {
     k.src = k.src_a = uint8_t(MTLBlendFactorOne);
     k.dst = k.dst_a = uint8_t(MTLBlendFactorZero);
     k.mask[0] = MTLColorWriteMaskAll;
-    [e setRenderPipelineState:Pipeline(k)];
+    DrawQuadWith(e, Pipeline(k), src, level, sw, sh, sr, dw, dh, dr, linear, curve);
+  }
+  // DrawQuad's draw with the pipeline given (the presenting thread has its
+  // own: Pipeline's cache is the encoding thread's).
+  void DrawQuadWith(id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> pipe, id<MTLTexture> src, int level,
+                    float sw, float sh, const Rect& sr, float dw, float dh, const Rect& dr, bool linear,
+                    const OutputCurve& curve = {}) {
+    [e setRenderPipelineState:pipe];
     const float r[12] = {float(dr.left) / dw * 2 - 1,  1 - float(dr.top) / dh * 2,
                          float(dr.right) / dw * 2 - 1, 1 - float(dr.bottom) / dh * 2,
                          float(sr.left) / sw,          float(sr.top) / sh,
@@ -8793,18 +9246,23 @@ void main() {
     [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
   }
 
-  // Premultiplied RGBA on top of the frame (the achievement toast).
-  void DrawAlphaQuad(id<MTLRenderCommandEncoder> e, id<MTLTexture> src, float dw, float dh, const Rect& dr) {
-    PipeKey k;
-    std::memset(&k, 0, sizeof k);
-    k.vs = kQuadVs;
-    k.ps = kQuadPs;
-    k.color[0] = uint16_t(MTLPixelFormatBGRA8Unorm);
-    k.blend = 1;
-    k.src = k.src_a = uint8_t(MTLBlendFactorOne);
-    k.dst = k.dst_a = uint8_t(MTLBlendFactorOneMinusSourceAlpha);
-    k.mask[0] = MTLColorWriteMaskAll;
-    [e setRenderPipelineState:Pipeline(k)];
+  // Premultiplied RGBA on top of the frame (the achievement toast). With
+  // `pipe`, that pipeline (the presenting thread's), else Pipeline's.
+  void DrawAlphaQuad(id<MTLRenderCommandEncoder> e, id<MTLTexture> src, float dw, float dh, const Rect& dr,
+                     id<MTLRenderPipelineState> pipe = nil) {
+    if (!pipe) {
+      PipeKey k;
+      std::memset(&k, 0, sizeof k);
+      k.vs = kQuadVs;
+      k.ps = kQuadPs;
+      k.color[0] = uint16_t(MTLPixelFormatBGRA8Unorm);
+      k.blend = 1;
+      k.src = k.src_a = uint8_t(MTLBlendFactorOne);
+      k.dst = k.dst_a = uint8_t(MTLBlendFactorOneMinusSourceAlpha);
+      k.mask[0] = MTLColorWriteMaskAll;
+      pipe = Pipeline(k);
+    }
+    [e setRenderPipelineState:pipe];
     const float r[12] = {float(dr.left) / dw * 2 - 1, 1 - float(dr.top) / dh * 2,
                          float(dr.right) / dw * 2 - 1, 1 - float(dr.bottom) / dh * 2,
                          0, 0, 1, 1, 0, 0, 0, 0};
@@ -8818,7 +9276,8 @@ void main() {
   // A bitmap the port supplied (SetPresentOverlay), on top of this present.
   // `scene` was captured when the frame was presented, after FirstScene().
   // With no overlay installed this returns without drawing.
-  void DrawAchievementOverlay(id<MTLRenderCommandEncoder> e, int pw, int ph, float scale, bool scene) {
+  void DrawAchievementOverlay(id<MTLRenderCommandEncoder> e, int pw, int ph, float scale, bool scene,
+                              id<MTLRenderPipelineState> alpha_pipe = nil) {
     const PresentOverlayFn fn = ::recomp::PresentOverlay();
     if (!fn) return;
     static bool logged = false;
@@ -8851,22 +9310,28 @@ void main() {
                     bytesPerRow:NSUInteger(bm.width * 4)];
       toast_serial_ = bm.serial;
     }
-    DrawAlphaQuad(e, toast_tex_, float(pw), float(ph), Rect{bm.x, bm.y, bm.x + bm.width, bm.y + bm.height});
+    DrawAlphaQuad(e, toast_tex_, float(pw), float(ph), Rect{bm.x, bm.y, bm.x + bm.width, bm.y + bm.height},
+                  alpha_pipe);
   }
+
 
   // On the encoding thread: the front buffer (bw x bh) to the window,
   // scaled to fit with its aspect kept, black around it (FitRect). Not
   // while the window cannot be seen.
   // t_present: when the game called Present (CACurrentMediaTime), for the
   // latency from that call to the display (0: not measured).
+  // fg: frame generation's plan for this frame (FgPlan): a frame made
+  // between the last one and this one, shown a refresh before it.
   void Show(__unsafe_unretained id<MTLTexture> front, int bw, int bh, double t_present = 0,
-            bool scene = false) {
+            bool scene = false, const FgShow& fg = {}) {
     // (The frame log has an "s" line for every image handed here, shown or
     // not: a frame that got no drawable is written as dropped, 0, so that a
     // reader counting them stays in step with the "p" lines when the window
     // is hidden or covered for a while.)
     if (SDL_GetWindowFlags(window_) &
         (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED)) {
+      // (RECOMP_FRAMEGEN_DUMP: frames made all the same, for their dumps.)
+      if (fg.make && !fg_dump_dir_.empty()) FgEncode(fg, front, fg.composed);
       FrameLogLine("s 0");
       return;
     }
@@ -8878,6 +9343,28 @@ void main() {
     }
     if (layer_.drawableSize.width != pw || layer_.drawableSize.height != ph)
       layer_.drawableSize = CGSizeMake(pw, ph);
+    // Frame generation: two drawables a frame, more than the layer can
+    // hand out ahead (3 at most) without the encoding thread waiting on the
+    // display: the frames go to a thread of their own (FgPresenterMain).
+    if (fg.on && fg.ring) return FgShowRing(fg, front, bw, bh, pw, ph, t_present, scene);
+    // The made frame first, a refresh before this one (frame_gen.h).
+    if (fg.make && FgEncode(fg, front, fg.composed)) {
+      ShowDrawable(fg.composed, bw, bh, pw, ph, 0, scene, false, fg.on);
+      if (fg_debug_ == 2) {  // (only the made frames: this one again in the real one's place)
+        ShowDrawable(fg.composed, bw, bh, pw, ph, t_present, scene, true, fg.on);
+        return;
+      }
+    }
+    ShowDrawable(front, bw, bh, pw, ph, t_present, scene, true, fg.on);
+  }
+
+  // Show's: `tex` (bw x bh) into the next drawable (pw x ph), presented.
+  // `real`: a frame the game presented (else one frame generation made):
+  // its presented handler frees the frame's slot (RECOMP_PACE_PRESENT)
+  // and measures the latency. `paced`: frame generation's frames, each
+  // shown a refresh at least.
+  void ShowDrawable(__unsafe_unretained id<MTLTexture> tex, int bw, int bh, int pw, int ph, double t_present,
+                    bool scene, bool real, bool paced) {
     id<CAMetalDrawable> drawable = nil;
     // (For the perf line: how long the encoding thread waits here.)
     const uint64_t wait_t0 = perf_.load(std::memory_order_relaxed) ? NowNs() : 0;
@@ -8893,7 +9380,7 @@ void main() {
     }
     if (wait_t0) show_wait_ns_.fetch_add(NowNs() - wait_t0, std::memory_order_relaxed);
     if (!drawable) {
-      FrameLogLine("s 0");
+      if (real) FrameLogLine("s 0");
       return;
     }
     MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -8901,10 +9388,10 @@ void main() {
     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
     rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTLRenderCommandEncoder> e = TimedRender(cmd_, rp, "show");
+    id<MTLRenderCommandEncoder> e = TimedRender(cmd_, rp, real ? "show" : "show made");
     const Rect r = FitRect(bw, bh, pw, ph);
     const bool same = r.right - r.left == bw && r.bottom - r.top == bh;
-    DrawQuad(e, MTLPixelFormatBGRA8Unorm, front, 0, float(bw), float(bh), {0, 0, bw, bh},
+    DrawQuad(e, MTLPixelFormatBGRA8Unorm, tex, 0, float(bw), float(bh), {0, 0, bw, bh},
              float(pw), float(ph), r, !same, output_curve_);
     int lw = 0, lh = 0;
     SDL_GetWindowSize(window_, &lw, &lh);
@@ -8915,27 +9402,946 @@ void main() {
     std::mutex* mu = &shown_mu_;
     std::vector<double>* shown = &shown_;
     std::vector<double>* latency = &latency_;
-    dispatch_semaphore_t slot = pace_present_ ? frames_free_ : nullptr;
-    frame_drawable_ = true;
+    dispatch_semaphore_t slot = pace_present_ && real ? frames_free_ : nullptr;
+    if (real) frame_drawable_ = true;
+    std::atomic<uint64_t>* fg_shown = &fg_shown_;
     [drawable addPresentedHandler:^(id<MTLDrawable> shown_drawable) {
       if (slot) dispatch_semaphore_signal(slot);  // RECOMP_PACE_PRESENT
       const double t = shown_drawable.presentedTime;
-      FrameLogLine("s %.4f", t);  // (the frame log's; 0: dropped)
+      if (real) FrameLogLine("s %.4f", t);  // (the frame log's; 0: dropped)
       if (t <= 0) return;  // dropped
+      if (!real) fg_shown->fetch_add(1, std::memory_order_relaxed);
       std::lock_guard<std::mutex> l(*mu);
       shown->push_back(t);
-      if (t_present > 0 && t > t_present) latency->push_back((t - t_present) * 1e3);
+      if (real && t_present > 0 && t > t_present) latency->push_back((t - t_present) * 1e3);
     }];
     // With vsync, shown no sooner than one refresh of the fastest rate
     // after the last: a variable-refresh display (ProMotion, Adaptive-Sync
     // set to Variable) then shows each frame when it is ready instead of
     // on a fixed 120 Hz grid (an 85 fps game shown 8.3 or 16.7 ms apart).
+    // Frame generation's frames: a refresh each, the made one and then the
+    // real one (a little under the refresh: the display's own period may
+    // be a hair shorter than its nominal rate's, and two would be waited).
     if (vsync_ && !link_on_)
-      [cmd_ presentDrawable:drawable afterMinimumDuration:MinFrameDuration()];
+      [cmd_ presentDrawable:drawable afterMinimumDuration:MinFrameDuration() * (paced ? 0.9 : 1.0)];
     else
       [cmd_ presentDrawable:drawable];
-    NotePresentation({bw, bh, pw, ph, r});
+    if (real) NotePresentation({bw, bh, pw, ph, r});
   }
+
+  // ---- frame generation (RECOMP_FRAMEGEN, frame_gen.h)
+
+
+  // Whether this GPU and system have MetalFX's frame interpolator.
+  bool FrameGenSupported(std::string* why) {
+    if (@available(macOS 26.0, iOS 26.0, tvOS 27.1, *)) {
+      if (![MTLFXFrameInterpolatorDescriptor supportsDevice:dev_]) {
+        *why = "MetalFX's frame interpolator is not available on this GPU";
+        return false;
+      }
+      return true;
+    }
+    *why = "MetalFX's frame interpolator needs macOS 26 or iOS 26";
+    return false;
+  }
+
+  // The interpolator for depth and motion of iw x ih and the back buffer's
+  // size, and its textures; made anew when either changes (a cut). False
+  // if MetalFX cannot (frame generation off from then on).
+  bool EnsureFg(NSUInteger dw, NSUInteger dh) {
+    if (fg_failed_) return false;
+    const NSUInteger bw = NSUInteger(bb_w_), bh = NSUInteger(bb_h_);
+    // The frames' size (RECOMP_FRAMEGEN_SCALE), even; the depth's and
+    // motion's: the scene's depth, or the frames' if smaller.
+    uint32_t fw = 0, fh = 0;
+    FrameGenSize(uint32_t(bw), uint32_t(bh), fg_scale_, kFgAutoPixels, &fw, &fh);
+    const NSUInteger ow = fw, oh = fh;
+    const NSUInteger iw = std::min(dw, ow), ih = std::min(dh, oh);
+    if (fg_interp_ && fg_in_w_ == iw && fg_in_h_ == ih && fg_out_w_ == ow && fg_out_h_ == oh && fg_bb_w_ == bw &&
+        fg_bb_h_ == bh)
+      return true;
+    if (@available(macOS 26.0, iOS 26.0, tvOS 27.1, *)) {
+      MTLFXFrameInterpolatorDescriptor* fd = [MTLFXFrameInterpolatorDescriptor new];
+      fd.colorTextureFormat = MTLPixelFormatBGRA8Unorm;
+      fd.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
+      fd.depthTextureFormat = MTLPixelFormatDepth32Float;
+      fd.motionTextureFormat = MTLPixelFormatRG16Float;
+      fd.inputWidth = iw;
+      fd.inputHeight = ih;
+      fd.outputWidth = ow;
+      fd.outputHeight = oh;
+      id<MTLFXFrameInterpolator> fi = [fd newFrameInterpolatorWithDevice:dev_];
+      if (!fi) {
+        WarnF("gfx: MetalFX frame interpolator %lux%lu -> %lux%lu unavailable: frame generation off\n",
+              (unsigned long)iw, (unsigned long)ih, (unsigned long)ow, (unsigned long)oh);
+        fg_failed_ = true;
+        return false;
+      }
+      if (!fg_down_pipe_) {
+        NSError* err = nil;
+        fg_down_pipe_ = [dev_ newComputePipelineStateWithFunction:[internal_lib_ newFunctionWithName:@"fg_down_cs"]
+                                                            error:&err];
+        if (!fg_down_pipe_) FatalF("gfx: fg_down_cs: %s", err.localizedDescription.UTF8String);
+      }
+      if (fg_eval_ && !fg_eval_pipe_) {
+        NSError* err = nil;
+        fg_eval_pipe_ = [dev_ newComputePipelineStateWithFunction:[internal_lib_ newFunctionWithName:@"fg_eval_cs"]
+                                                            error:&err];
+        if (!fg_eval_pipe_) FatalF("gfx: fg_eval_cs: %s", err.localizedDescription.UTF8String);
+      }
+      if (!fg_compose_pipe_) {
+        NSError* err = nil;
+        fg_compose_pipe_ = [dev_ newComputePipelineStateWithFunction:[internal_lib_ newFunctionWithName:@"fg_compose_cs"]
+                                                               error:&err];
+        if (fg_compose_pipe_)
+          fg_hud_pipe_ = [dev_ newComputePipelineStateWithFunction:[internal_lib_ newFunctionWithName:@"fg_hud_debug_cs"]
+                                                             error:&err];
+        if (!fg_compose_pipe_ || !fg_hud_pipe_) {
+          WarnF("gfx: frame generation's HUD pass: %s: frame generation off\n",
+                err ? err.localizedDescription.UTF8String : "no pipeline");
+          fg_failed_ = true;
+          return false;
+        }
+      }
+      if (fg_refine_ && !fg_luma_pipe_) {
+        NSError* err = nil;
+        auto pipe = [&](NSString* name) {
+          id<MTLFunction> fn = [internal_lib_ newFunctionWithName:name];
+          return fn ? [dev_ newComputePipelineStateWithFunction:fn error:&err] : nil;
+        };
+        fg_luma_pipe_ = pipe(@"fg_luma_cs");
+        fg_block_pipe_ = pipe(@"fg_block_cs");
+        fg_pick_pipe_ = pipe(@"fg_pick_cs");
+        if (!fg_luma_pipe_ || !fg_block_pipe_ || !fg_pick_pipe_) {
+          WarnF("gfx: frame generation's motion refinement: %s: the camera's motion alone\n",
+                err ? err.localizedDescription.UTF8String : "no pipeline");
+          fg_refine_ = false;
+        }
+      }
+      for (id o : {(id)fg_interp_, (id)fg_scene_[0], (id)fg_scene_[1], (id)fg_scene_[2], (id)fg_motion_, (id)fg_depth_,
+                   (id)fg_out_, (id)fg_composed_, (id)fg_lh_[0], (id)fg_lh_[1], (id)fg_lh_[2], (id)fg_lq_[0],
+                   (id)fg_lq_[1], (id)fg_lq_[2], (id)fg_blk_[0], (id)fg_blk_[1], (id)fg_blk_[2], (id)fg_motion_ref_,
+                   (id)fg_hudref_})
+        if (o) Keep(o);
+      auto tex = [&](MTLPixelFormat pf, NSUInteger w, NSUInteger h, MTLTextureUsage usage) {
+        MTLTextureDescriptor* td =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = usage;
+        return [dev_ newTextureWithDescriptor:td];
+      };
+      const bool scaled = ow != bw || oh != bh;  // (scenes filtered down: written by fg_down_cs)
+      for (int i = 0; i < FgScenes(); i++)
+        fg_scene_[i] = tex(MTLPixelFormatBGRA8Unorm, ow, oh,
+                           MTLTextureUsageShaderRead | fi.colorTextureUsage |
+                               (scaled ? MTLTextureUsageShaderWrite : MTLTextureUsageUnknown));
+      fg_motion_ = tex(MTLPixelFormatRG16Float, iw, ih,
+                       MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | fi.motionTextureUsage);
+      fg_depth_ = tex(MTLPixelFormatDepth32Float, iw, ih,
+                      MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | fi.depthTextureUsage);
+      fg_out_ = tex(MTLPixelFormatBGRA8Unorm, ow, oh, MTLTextureUsageShaderRead | fi.outputTextureUsage);
+      fg_composed_ = tex(MTLPixelFormatBGRA8Unorm, bw, bh, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+      fg_hudref_ = scaled ? tex(MTLPixelFormatBGRA8Unorm, bw, bh, MTLTextureUsageShaderRead) : nil;
+      if (!fg_scene_[0] || !fg_scene_[1] || !fg_motion_ || !fg_depth_ || !fg_out_ || !fg_composed_ ||
+          (scaled && !fg_hudref_)) {
+        WarnF("gfx: frame generation's textures could not be made: frame generation off\n");
+        fg_failed_ = true;
+        return false;
+      }
+      for (int i = 0; i < 3; i++) fg_luma_ok_[i] = fg_blk_ok_[i] = false;
+      ev_n_ = 0;
+      if (fg_refine_) {
+        const NSUInteger hw = std::max<NSUInteger>(1, ow / 2), hh = std::max<NSUInteger>(1, oh / 2);
+        const NSUInteger qw = std::max<NSUInteger>(1, hw / 2), qh = std::max<NSUInteger>(1, hh / 2);
+        const MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        for (int i = 0; i < FgScenes(); i++) {
+          fg_lh_[i] = tex(MTLPixelFormatR16Float, hw, hh, rw);
+          fg_lq_[i] = tex(MTLPixelFormatR16Float, qw, qh, rw);
+          fg_blk_[i] = tex(MTLPixelFormatRGBA16Float, (qw + 3) / 4, (qh + 3) / 4, rw);
+        }
+        fg_motion_ref_ = tex(MTLPixelFormatRG16Float, iw, ih, rw | fi.motionTextureUsage);
+        if (!fg_lh_[0] || !fg_lh_[1] || !fg_lq_[0] || !fg_lq_[1] || !fg_blk_[0] || !fg_blk_[1] || !fg_motion_ref_ ||
+            (fg_eval_ && (!fg_lh_[2] || !fg_lq_[2] || !fg_blk_[2]))) {
+          WarnF("gfx: frame generation's motion refinement: no textures: the camera's motion alone\n");
+          fg_refine_ = false;
+        }
+      }
+      if (fg_ab_) {
+        if (fg_interp_ab_) Keep(fg_interp_ab_);
+        if (fg_out_ab_) Keep(fg_out_ab_);
+        fg_interp_ab_ = [fd newFrameInterpolatorWithDevice:dev_];
+        fg_out_ab_ = tex(MTLPixelFormatBGRA8Unorm, ow, oh, MTLTextureUsageShaderRead | fi.outputTextureUsage);
+        if (!fg_interp_ab_ || !fg_out_ab_) fg_ab_ = false;
+      }
+      fg_interp_ = fi;
+      fg_in_w_ = iw, fg_in_h_ = ih, fg_out_w_ = ow, fg_out_h_ = oh;
+      fg_bb_w_ = bw, fg_bb_h_ = bh;
+      fg_remade_ = true;
+      EnsureMotionPipe();
+      std::fprintf(stderr, "gfx: MetalFX frame interpolator: depth and motion %lux%lu, frames %lux%lu%s\n",
+                   (unsigned long)iw, (unsigned long)ih, (unsigned long)ow, (unsigned long)oh,
+                   ow != bw || oh != bh ? ", filtered up to the back buffer's size" : "");
+      return true;
+    }
+    fg_failed_ = true;
+    return false;
+  }
+
+  // At the composite (the scene finished in the back buffer, before the
+  // HUD): the scene copied for frame generation, the camera's motion from
+  // its depth and that depth as MetalFX takes it, and the camera's numbers.
+  void FgCapture() {
+    fg_frame_ = {};
+    __unsafe_unretained id<MTLTexture> depth = scene_depth_;
+    if (fg_failed_ || !depth || !HaveCamera()) return;
+    double n = 0, f = 0, view[16], proj[16];
+    FrameGenCamera cam;
+    if (!NearFar(vp_cur_, &n, &f) || !RtSplitCamera(vp_cur_, view, proj) || !FrameGenCameraOf(proj, n, f, &cam))
+      return;
+    const NSUInteger iw = depth.width, ih = depth.height;
+    if (!EnsureFg(iw, ih)) return;
+    const bool reversed = ReversedDepth(depth.pixelFormat);
+    struct M16 {
+      float v[16];
+    } mm;
+    const bool cut = MotionMatrix(mm.v, reversed) || fg_remade_;
+    fg_remade_ = false;
+    const int k = fg_write_;
+    fg_write_ = (k + 1) % FgScenes();
+    // RECOMP_FRAMEGEN_EVAL: the motion over two frames, from the one two
+    // before (FgEvalStep), every other frame.
+    const bool ev = fg_eval_ && FgEvalStep(cut, reversed, mm.v);
+    // FgRefine against the last frame's scene (when it has its luma).
+    const int last = fg_eval_ ? (ev ? (k + 1) % 3 : -1) : fg_last_scene_;
+    const bool refine = fg_refine_ && last >= 0 && last != k && fg_luma_ok_[last];
+    if (fg_refine_) {
+      fg_luma_ok_[k] = true;
+      fg_blk_ok_[k] = refine;
+    }
+    __unsafe_unretained id<MTLTexture> back = backbuffer_, copy = fg_scene_[k], motion = fg_motion_,
+                                       fdepth = fg_depth_, hudref = fg_hudref_;
+    __unsafe_unretained id<MTLRenderPipelineState> mp = motion_pipe_;
+    __unsafe_unretained id<MTLDepthStencilState> ds = depth_copy_ds_;
+    __unsafe_unretained id<MTLComputePipelineState> down = fg_down_pipe_;
+    Rec([=, this] {
+      if (hudref) {  // (RECOMP_FRAMEGEN_SCALE: the scene at its size, and as it is for the HUD's pixels)
+        id<MTLBlitCommandEncoder> bl = TimedBlit(cmd_, "fg scene");
+        [bl copyFromTexture:back toTexture:hudref];
+        [bl endEncoding];
+        id<MTLComputeCommandEncoder> ce = TimedCompute(cmd_, "fg scene down");
+        [ce setComputePipelineState:down];
+        [ce setTexture:back atIndex:0];
+        [ce setTexture:copy atIndex:1];
+        [ce dispatchThreads:MTLSizeMake(copy.width, copy.height, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+        [ce endEncoding];
+      } else {
+        id<MTLBlitCommandEncoder> bl = TimedBlit(cmd_, "fg scene");
+        [bl copyFromTexture:back toTexture:copy];
+        [bl endEncoding];
+      }
+      // Motion, and the depth MetalFX takes, in one pass (as Composite's).
+      MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+      rp.colorAttachments[0].texture = motion;
+      rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+      rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+      rp.depthAttachment.texture = fdepth;
+      rp.depthAttachment.loadAction = MTLLoadActionDontCare;
+      rp.depthAttachment.storeAction = MTLStoreActionStore;
+      id<MTLRenderCommandEncoder> e = TimedRender(cmd_, rp, "fg motion");
+      [e setRenderPipelineState:mp];
+      [e setDepthStencilState:ds];
+      [e setFragmentTexture:depth atIndex:0];
+      [e setFragmentBytes:mm.v length:sizeof mm.v atIndex:0];
+      [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      [e endEncoding];
+    });
+    if (fg_refine_) FgRefine(k, refine ? last : -1);
+    if (fg_eval_) {
+      if (ev) FgEvalJudge(k, refine, cam, reversed, view, proj, fg_in_w_, fg_in_h_);
+      return;  // (nothing made to show)
+    }
+    FgFrame& fr = fg_frame_;
+    fr.valid = true;
+    fr.refined = refine;
+    fr.cut = cut;
+    fr.scene = k;
+    fr.w = uint32_t(fg_in_w_);  // (the motion's size: MetalFX's motion in its pixels)
+    fr.h = uint32_t(fg_in_h_);
+    fr.cam = cam;
+    fr.reversed = reversed;
+    // The camera's matrices as MetalFX takes them (column vectors), the
+    // projection's depth as the depth is stored (1 - d: z' = w - z).
+    if (reversed)
+      for (int r = 0; r < 4; r++) proj[r * 4 + 2] = proj[r * 4 + 3] - proj[r * 4 + 2];
+    for (int i = 0; i < 16; i++) {
+      fr.view[i] = float(view[i]);
+      fr.proj[i] = float(proj[i]);
+    }
+  }
+
+  // RECOMP_FRAMEGEN_EVAL, FgCapture's: the camera's history, and whether
+  // this frame is judged (every other frame with the two before it
+  // uncut); if so, `m` becomes the motion from the frame two before.
+  bool FgEvalStep(bool cut, bool reversed, float m[16]) {
+    bool judge = !cut && ev_n_ >= 2 && !ev_cut_ && ev_phase_;
+    if (judge) {
+      double inv[16], mm[16];
+      judge = Invert4(vp_cur_, inv);
+      if (judge) {
+        Mul4(inv, ev_vp_[1], mm);
+        for (int i = 0; i < 16; i++) m[i] = float(mm[i]);
+        if (reversed)
+          for (int c = 0; c < 4; c++) {
+            m[12 + c] += m[8 + c];
+            m[8 + c] = -m[8 + c];
+          }
+      }
+    }
+    const double now = CACurrentMediaTime();
+    ev_dt_ = float(now - ev_t_[1]);
+    std::memcpy(ev_vp_[1], ev_vp_[0], sizeof ev_vp_[0]);
+    std::memcpy(ev_vp_[0], vp_cur_, sizeof ev_vp_[0]);
+    ev_t_[1] = ev_t_[0];
+    ev_t_[0] = now;
+    ev_cut_ = cut;
+    ev_n_ = cut ? 1 : std::min(ev_n_ + 1, 2);
+    // (Pairs in turn, k-2 to k then k to k+2: each made from the last one's
+    // newest frame, as when shown; a cut starts them again.)
+    if (cut) ev_reset_ = true;
+    ev_phase_ = cut ? true : !ev_phase_;
+    return judge;
+  }
+
+  // The frame between scene k's frame and the one two before, made with
+  // FgRefine's motion (if `refined`) and with the camera's, compared with
+  // the frame really between (fg_eval_cs, summed in ev_sum_).
+  void FgEvalJudge(int k, bool refined, const FrameGenCamera& cam, bool reversed, const double view[16],
+                   double proj[16], NSUInteger iw, NSUInteger ih) {
+    FgShow fs;
+    fs.on = fs.make = true;
+    fs.reset = ev_reset_;
+    ev_reset_ = false;
+    fs.dt = ev_dt_;
+    fs.cam = cam;
+    fs.reversed = reversed;
+    fs.matrices = fg_matrices_;
+    if (reversed)
+      for (int r = 0; r < 4; r++) proj[r * 4 + 2] = proj[r * 4 + 3] - proj[r * 4 + 2];
+    for (int i = 0; i < 16; i++) {
+      fs.view[i] = float(view[i]);
+      fs.proj[i] = float(proj[i]);
+    }
+    fs.mv_scale[0] = mv_sign_ * float(iw);
+    fs.mv_scale[1] = mv_sign_ * float(ih);
+    fs.interp = fg_interp_;
+    fs.interp_ab = fg_interp_ab_;
+    fs.cur = fg_scene_[k];
+    fs.prev = fg_scene_[(k + 1) % 3];
+    fs.depth = fg_depth_;
+    fs.motion = refined ? fg_motion_ref_ : fg_motion_;
+    fs.motion_cam = fg_motion_;
+    fs.out = fg_out_;
+    fs.out_ab = fg_out_ab_;
+    __unsafe_unretained id<MTLTexture> truth = fg_scene_[(k + 2) % 3];
+    __unsafe_unretained id<MTLComputePipelineState> pipe = fg_eval_pipe_;
+    Rec([=, this] {
+      FgInterpolate(fs, fs.interp, fs.motion, fs.out);
+      FgInterpolate(fs, fs.interp_ab, fs.motion_cam, fs.out_ab);
+      const NSUInteger w = truth.width, h = truth.height;
+      id<MTLBuffer> rows = [dev_ newBufferWithLength:h * 4 * sizeof(float) * 4 options:MTLResourceStorageModeShared];
+      if (!rows) return;
+      id<MTLComputeCommandEncoder> e = TimedCompute(cmd_, "fg eval");
+      [e setComputePipelineState:pipe];
+      [e setTexture:truth atIndex:0];
+      [e setTexture:fs.out atIndex:1];
+      [e setTexture:fs.out_ab atIndex:2];
+      [e setTexture:fs.prev atIndex:3];
+      [e setTexture:fs.cur atIndex:4];
+      [e setTexture:fs.motion atIndex:5];
+      [e setTexture:fs.motion_cam atIndex:6];
+      [e setBuffer:rows offset:0 atIndex:0];
+      [e dispatchThreads:MTLSizeMake(h, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      [e endEncoding];
+      // (RECOMP_FRAMEGEN_DUMP: _d_shown is the truth here, _e_composed the made frame.)
+      if (!fg_dump_dir_.empty() && fg_dump_n_++ % uint64_t(fg_dump_every_) == uint64_t(fg_dump_every_) - 1)
+        FgDump(fs, truth, fs.out);
+      std::mutex* mu = &ev_mu_;
+      double* sum = ev_sum_;
+      uint64_t* frames = &ev_frames_;
+      uint64_t* px = &ev_px_;
+      [cmd_ addCompletedHandler:^(id<MTLCommandBuffer>) {
+        const float* r = static_cast<const float*>(rows.contents);
+        double t[14] = {};
+        for (NSUInteger y = 0; y < h; y++) {
+          for (int i = 0; i < 12; i++) t[i] += r[y * 16 + i];
+          t[12] += r[y * 16 + 12];
+          t[13] += r[y * 16 + 13];
+        }
+        std::lock_guard<std::mutex> l(*mu);
+        for (int i = 0; i < 14; i++) sum[i] += t[i];
+        ++*frames;
+        *px += uint64_t(w) * h;
+      }];
+    });
+  }
+
+  // FgCapture's (RECOMP_FRAMEGEN_REFINE): the luma of scene k at half and
+  // a quarter of the size, and with the last frame's (scene `last`, -1:
+  // none) the motion of what moves on its own into fg_motion_ref_
+  // (fg_block_cs, fg_pick_cs).
+  void FgRefine(int k, int last) {
+    __unsafe_unretained id<MTLTexture> scene = fg_scene_[k], lh = fg_lh_[k], lq = fg_lq_[k], blk = fg_blk_[k],
+                                       cam = fg_motion_, out = fg_motion_ref_;
+    __unsafe_unretained id<MTLTexture> plh = last >= 0 ? fg_lh_[last] : nil, plq = last >= 0 ? fg_lq_[last] : nil,
+                                       pblk = last >= 0 ? fg_blk_[last] : nil;
+    const bool pblk_ok = last >= 0 && fg_blk_ok_[last];
+    __unsafe_unretained id<MTLComputePipelineState> luma = fg_luma_pipe_, block = fg_block_pipe_, pick = fg_pick_pipe_;
+    Rec([=, this] {
+      id<MTLComputeCommandEncoder> e = TimedCompute(cmd_, "fg refine");
+      auto grid = [&](id<MTLComputePipelineState> ps, NSUInteger w, NSUInteger h) {
+        [e setComputePipelineState:ps];
+        [e dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+      };
+      uint32_t from_luma = 0;
+      [e setTexture:scene atIndex:0];
+      [e setTexture:lh atIndex:1];
+      [e setBytes:&from_luma length:sizeof from_luma atIndex:0];
+      grid(luma, lh.width, lh.height);
+      from_luma = 1;
+      [e setTexture:lh atIndex:0];
+      [e setTexture:lq atIndex:1];
+      [e setBytes:&from_luma length:sizeof from_luma atIndex:0];
+      grid(luma, lq.width, lq.height);
+      if (plh) {
+        struct {
+          float q[2], h[2];
+          uint32_t n[2];
+          uint32_t last;
+          float noise;
+        } ba = {{float(lq.width), float(lq.height)},
+                {float(lh.width), float(lh.height)},
+                {uint32_t(blk.width), uint32_t(blk.height)},
+                pblk_ok ? 1u : 0u,
+                0.004f};
+        [e setTexture:lq atIndex:0];
+        [e setTexture:plq atIndex:1];
+        [e setTexture:lh atIndex:2];
+        [e setTexture:plh atIndex:3];
+        [e setTexture:cam atIndex:4];
+        [e setTexture:pblk atIndex:5];
+        [e setTexture:blk atIndex:6];
+        [e setBytes:&ba length:sizeof ba atIndex:0];
+        grid(block, blk.width, blk.height);
+        struct {
+          float m[2], h[2], q[2];
+          uint32_t n[2];
+          float noise, pad;  // (FgPickArgs's size: a float2's alignment)
+        } pa = {{float(out.width), float(out.height)},
+                {float(lh.width), float(lh.height)},
+                {float(lq.width), float(lq.height)},
+                {uint32_t(blk.width), uint32_t(blk.height)},
+                0.004f,
+                0};
+        [e setTexture:cam atIndex:0];
+        [e setTexture:blk atIndex:1];
+        [e setTexture:lh atIndex:2];
+        [e setTexture:plh atIndex:3];
+        [e setTexture:out atIndex:4];
+        [e setBytes:&pa length:sizeof pa atIndex:0];
+        grid(pick, (out.width + 1) / 2, (out.height + 1) / 2);
+      }
+      [e endEncoding];
+    });
+  }
+
+  // At Present: frame generation's plan for the frame (FrameGenPlanner)
+  // and what Show needs for it.
+  FgShow FgPlan(__unsafe_unretained id<MTLTexture> shown, double t_present) {
+    FgShow s;
+    s.on = true;
+    const FgFrame fr = fg_frame_;
+    fg_frame_ = {};
+    FrameGenPlanner::Frame pf;
+    pf.scene = fr.valid;
+    pf.cut = fr.cut;
+    pf.w = fr.w;
+    pf.h = fr.h;
+    pf.t = t_present;
+    const FrameGenPlanner::Plan p = fg_planner_.Next(pf);
+    const int prev = fg_last_scene_;
+    fg_last_scene_ = fr.valid ? fr.scene : -1;
+    FgRing(shown.width, shown.height, &s);
+    if (!p.make || prev < 0 || !fg_interp_ || shown.width != fg_bb_w_ || shown.height != fg_bb_h_) return s;
+    s.make = true;
+    s.reset = p.reset;
+    s.dt = p.dt;
+    s.cam = fr.cam;
+    s.reversed = fr.reversed;
+    s.matrices = fg_matrices_;
+    std::memcpy(s.view, fr.view, sizeof s.view);
+    std::memcpy(s.proj, fr.proj, sizeof s.proj);
+    s.mv_scale[0] = mv_sign_ * float(fr.w);
+    s.mv_scale[1] = mv_sign_ * float(fr.h);
+    s.interp = fg_interp_;
+    s.cur = fg_scene_[fr.scene];
+    s.prev = fg_scene_[prev];
+    s.hudref = fg_hudref_ ? fg_hudref_ : s.cur;
+    s.depth = fg_depth_;
+    s.motion = fr.refined ? fg_motion_ref_ : fg_motion_;
+    s.out = fg_out_;
+    s.composed = fg_composed_;
+    s.compose = fg_debug_ == 1 ? fg_hud_pipe_ : fg_compose_pipe_;
+    if (fg_ab_ && fr.refined) {
+      s.interp_ab = fg_interp_ab_;
+      s.motion_cam = fg_motion_;
+      s.out_ab = fg_out_ab_;
+    }
+    return s;
+  }
+
+  // On the encoding thread: the frame between the last one and this one
+  // (shown: this one finished, with its HUD) into fg.composed, in the
+  // frame's command buffer. False if it could not be made.
+  bool FgEncode(const FgShow& fg, __unsafe_unretained id<MTLTexture> shown,
+                __unsafe_unretained id<MTLTexture> composed) {
+    if (@available(macOS 26.0, iOS 26.0, tvOS 27.1, *)) {
+      FgInterpolate(fg, fg.interp, fg.motion, fg.out);
+      TimedMarkerAfter(cmd_, "fg interpolate", fg.out, gp_scratch_);
+      if (fg.interp_ab) FgInterpolate(fg, fg.interp_ab, fg.motion_cam, fg.out_ab);
+      id<MTLComputeCommandEncoder> e = TimedCompute(cmd_, "fg hud");
+      [e setComputePipelineState:fg.compose];
+      [e setTexture:fg.out atIndex:0];
+      [e setTexture:fg.hudref atIndex:1];
+      [e setTexture:shown atIndex:2];
+      [e setTexture:composed atIndex:3];
+      [e dispatchThreads:MTLSizeMake(composed.width, composed.height, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+      [e endEncoding];
+      if (!fg_dump_dir_.empty() && fg_dump_n_++ % uint64_t(fg_dump_every_) == uint64_t(fg_dump_every_) - 1)
+        FgDump(fg, shown, composed);
+      fg_made_.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
+    return false;
+  }
+
+  // The encoding thread's: MetalFX's frame between fg.prev and fg.cur
+  // from `motion` into `out`.
+  void FgInterpolate(const FgShow& fg, __unsafe_unretained id interp, __unsafe_unretained id<MTLTexture> motion,
+                     __unsafe_unretained id<MTLTexture> out) {
+    if (@available(macOS 26.0, iOS 26.0, tvOS 27.1, *)) {
+      __unsafe_unretained id<MTLFXFrameInterpolator> fi = interp;
+      fi.colorTexture = fg.cur;
+      fi.prevColorTexture = fg.prev;
+      fi.depthTexture = fg.depth;
+      fi.motionTexture = motion;
+      fi.outputTexture = out;
+      fi.uiTexture = nil;
+      fi.motionVectorScaleX = fg.mv_scale[0];
+      fi.motionVectorScaleY = fg.mv_scale[1];
+      fi.deltaTime = fg.dt;
+      fi.nearPlane = fg.cam.near_plane;
+      fi.farPlane = fg.cam.far_plane;
+      fi.fieldOfView = fg.cam.fov_y_deg;
+      fi.aspectRatio = fg.cam.aspect;
+      fi.jitterOffsetX = 0;  // (the scene is resolved: the jitter is in the depth only)
+      fi.jitterOffsetY = 0;
+      fi.depthReversed = fg.reversed;
+      fi.shouldResetHistory = fg.reset;
+      if (@available(macOS 27.0, iOS 27.0, tvOS 27.1, *)) {
+        simd_float4x4 v = matrix_identity_float4x4, p = matrix_identity_float4x4;
+        if (fg.matrices) {
+          // (Row-vector matrices: simd's column-vector ones are their transposes.)
+          for (int i = 0; i < 4; i++) {
+            v.columns[i] = simd_make_float4(fg.view[i * 4], fg.view[i * 4 + 1], fg.view[i * 4 + 2], fg.view[i * 4 + 3]);
+            p.columns[i] = simd_make_float4(fg.proj[i * 4], fg.proj[i * 4 + 1], fg.proj[i * 4 + 2], fg.proj[i * 4 + 3]);
+          }
+        }
+        fi.worldToViewMatrix = v;
+        fi.viewToClipMatrix = p;
+      }
+      [fi encodeToCommandBuffer:cmd_];
+    }
+  }
+
+  // RECOMP_FRAMEGEN_DUMP: a made frame and its inputs as PNGs, once the
+  // frame's command buffer is done: <n>_a_prev (the last frame's scene),
+  // _b_made (MetalFX's output), _c_cur (this frame's scene), _d_shown (this
+  // frame with its HUD), _e_composed (what is shown made), _f_motion (the
+  // camera's motion: grey none, red right, green down, 32 px full scale).
+  void FgDump(const FgShow& fg, __unsafe_unretained id<MTLTexture> shown, __unsafe_unretained id<MTLTexture> composed) {
+    const NSUInteger mw = fg.motion.width, mh = fg.motion.height;
+    __unsafe_unretained id<MTLTexture> texs[7] = {fg.prev, fg.out, fg.cur, shown, composed, fg.motion, fg.out_ab};
+    const int ntex = fg.out_ab ? 7 : 6;
+    struct Size {
+      NSUInteger w, h;
+    };
+    std::vector<Size> sizes;
+    for (int i = 0; i < ntex; i++) sizes.push_back({texs[i].width, texs[i].height});
+    NSMutableArray<id<MTLBuffer>>* bufs = [NSMutableArray new];
+    id<MTLBlitCommandEncoder> bl = [cmd_ blitCommandEncoder];
+    for (int i = 0; i < ntex; i++) {
+      const NSUInteger tw = sizes[i].w, th = sizes[i].h, row = tw * 4;
+      id<MTLBuffer> b = [dev_ newBufferWithLength:row * th options:MTLResourceStorageModeShared];
+      if (!b) return;
+      [bl copyFromTexture:texs[i]
+                   sourceSlice:0
+                   sourceLevel:0
+                  sourceOrigin:MTLOriginMake(0, 0, 0)
+                    sourceSize:MTLSizeMake(tw, th, 1)
+                      toBuffer:b
+             destinationOffset:0
+        destinationBytesPerRow:row
+      destinationBytesPerImage:row * th];
+      [bufs addObject:b];
+    }
+    [bl endEncoding];
+    const std::string base = fg_dump_dir_ + "/" + std::to_string(fg_dump_index_++);
+    const float mvx = fg.mv_scale[0], mvy = fg.mv_scale[1];
+    std::fprintf(stderr, "gfx: frame generation: %s_*.png (dt %.1f ms%s, fov %.1f, aspect %.3f, near %.3g, far %.4g)\n",
+                 base.c_str(), fg.dt * 1e3, fg.reset ? ", history reset" : "", fg.cam.fov_y_deg, fg.cam.aspect,
+                 fg.cam.near_plane, fg.cam.far_plane);
+    [cmd_ addCompletedHandler:^(id<MTLCommandBuffer>) {
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        static const char* const kNames[5] = {"a_prev", "b_made", "c_cur", "d_shown", "e_composed"};
+        for (int i = 0; i < 5; i++) WritePng(base + "_" + kNames[i] + ".png", bufs[i].contents, sizes[i].w, sizes[i].h);
+        // The motion (RG16Float, texture coordinates) in pixels as colours.
+        std::vector<uint8_t> px(mw * mh * 4);
+        const auto* mv = static_cast<const __fp16*>(bufs[5].contents);
+        for (NSUInteger i = 0; i < mw * mh; i++) {
+          auto c = [](float v) { return uint8_t(std::clamp(128.0f + v * 4.0f, 0.0f, 255.0f)); };
+          const float x = float(mv[i * 2]) * mvx, y = float(mv[i * 2 + 1]) * mvy;
+          px[i * 4 + 0] = 128;   // B
+          px[i * 4 + 1] = c(y);  // G
+          px[i * 4 + 2] = c(x);  // R
+          px[i * 4 + 3] = 255;
+        }
+        WritePng(base + "_f_motion.png", px.data(), mw, mh);
+        if (bufs.count > 6) WritePng(base + "_g_made_cam.png", bufs[6].contents, sizes[6].w, sizes[6].h);
+      });
+    }];
+  }
+  static void WritePng(const std::string& path, const void* bgra, NSUInteger w, NSUInteger h) {
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGDataProviderRef dp = CGDataProviderCreateWithData(nullptr, bgra, w * h * 4, nullptr);
+    CGImageRef img = CGImageCreate(w, h, 8, 32, w * 4, cs,
+                                   CGBitmapInfo(kCGBitmapByteOrder32Little) | CGBitmapInfo(kCGImageAlphaNoneSkipFirst),
+                                   dp, nullptr, false, kCGRenderingIntentDefault);
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(nullptr, reinterpret_cast<const UInt8*>(path.c_str()),
+                                                           CFIndex(path.size()), false);
+    if (img && url) {
+      if (CGImageDestinationRef d = CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, nullptr)) {
+        CGImageDestinationAddImage(d, img, nullptr);
+        CGImageDestinationFinalize(d);
+        CFRelease(d);
+      }
+    }
+    if (url) CFRelease(url);
+    if (img) CGImageRelease(img);
+    CGDataProviderRelease(dp);
+    CGColorSpaceRelease(cs);
+  }
+  std::string fg_dump_dir_;
+  bool fg_ab_ = false;  // RECOMP_FRAMEGEN_DUMP_AB
+  id fg_interp_ab_ = nil;
+  id<MTLTexture> fg_out_ab_ = nil;
+  int fg_dump_every_ = 60;
+  uint64_t fg_dump_n_ = 0, fg_dump_index_ = 0;
+
+  // ---- frame generation's presenting thread
+  //
+  // Show hands each presented frame (and the frame made before it) to
+  // this thread: copied into a ring slot in the frame's command buffer,
+  // which then signals fg_event_. The thread waits for a drawable (the
+  // display's pace), draws the slot into it from a command buffer of its
+  // own queue that waits for that event, presents the made frame and then
+  // the real one a refresh later, and frees the slot when the GPU has read
+  // it. The encoding thread waits only for a free slot (kFgRing frames
+  // ahead of the display), so it encodes the next frames meanwhile.
+  static constexpr int kFgRing = 3;
+  struct FgRingSlot {
+    id<MTLTexture> made = nil, real = nil;
+  };
+  FgRingSlot fg_ring_[kFgRing];  // recording thread (EnsureFgRing); handed over in FgShow
+  NSUInteger fg_ring_w_ = 0, fg_ring_h_ = 0;
+  int fg_ring_next_ = 0;            // encoding thread
+  uint64_t fg_event_value_ = 0;     // encoding thread
+  dispatch_semaphore_t fg_ring_free_ = nil;
+  id<MTLCommandQueue> fg_queue_ = nil;
+  id<MTLEvent> fg_event_ = nil;
+  id<MTLRenderPipelineState> fg_quad_pipe_ = nil, fg_alpha_pipe_ = nil;
+  bool fg_ring_failed_ = false;
+  struct FgJob {
+    id<MTLTexture> made = nil, real = nil;  // (held: a ring made anew keeps the old one's alive here)
+    uint64_t event = 0;   // fg_event_'s value once the slot is written
+    int bw = 0, bh = 0, pw = 0, ph = 0;
+    double t_present = 0;
+    double refresh = 0;   // MinFrameDuration's (NSScreen: not this thread's to ask)
+    float point_scale = 1;  // pixels a point (the achievement toast's)
+    bool scene = false;   // (the achievement toast's)
+    bool frees_frame = false;  // RECOMP_PACE_PRESENT: the real frame's showing frees its frame's slot
+    bool stop = false;
+  };
+  std::thread fg_presenter_;
+  std::mutex fg_job_mu_;
+  std::condition_variable fg_job_cv_;
+  std::deque<FgJob> fg_jobs_;
+
+  // The ring at the back buffer's size, the queue, event and pipelines,
+  // and the thread (first use). False if they cannot be made (frame
+  // generation shows its frames from the encoding thread then).
+  bool EnsureFgRing(NSUInteger w, NSUInteger h) {
+    if (fg_ring_failed_) return false;
+    if (!fg_queue_) {
+      fg_queue_ = [dev_ newCommandQueue];
+      fg_event_ = [dev_ newEvent];
+      NSError* err = nil;
+      MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+      pd.vertexFunction = [internal_lib_ newFunctionWithName:@"quad_vs"];
+      pd.fragmentFunction = [internal_lib_ newFunctionWithName:output_curve_.Active() ? @"quad_curve_fs" : @"quad_fs"];
+      pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+      fg_quad_pipe_ = [dev_ newRenderPipelineStateWithDescriptor:pd error:&err];
+      pd.fragmentFunction = [internal_lib_ newFunctionWithName:@"quad_fs"];
+      pd.colorAttachments[0].blendingEnabled = YES;
+      pd.colorAttachments[0].sourceRGBBlendFactor = pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+      pd.colorAttachments[0].destinationRGBBlendFactor = pd.colorAttachments[0].destinationAlphaBlendFactor =
+          MTLBlendFactorOneMinusSourceAlpha;
+      if (fg_quad_pipe_) fg_alpha_pipe_ = [dev_ newRenderPipelineStateWithDescriptor:pd error:&err];
+      if (!fg_queue_ || !fg_event_ || !fg_quad_pipe_ || !fg_alpha_pipe_) {
+        WarnF("gfx: frame generation's presenting thread: %s: frames shown from the encoding thread\n",
+              err ? err.localizedDescription.UTF8String : "no queue or event");
+        fg_ring_failed_ = true;
+        return false;
+      }
+      fg_ring_free_ = dispatch_semaphore_create(kFgRing);
+      fg_presenter_ = std::thread([this] { FgPresenterMain(); });
+    }
+    if (fg_ring_w_ == w && fg_ring_h_ == h && fg_ring_[0].made) return true;
+    for (FgRingSlot& sl : fg_ring_) {
+      for (id o : {(id)sl.made, (id)sl.real})
+        if (o) Keep(o);
+      auto tex = [&](MTLTextureUsage usage) {
+        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:w
+                                                                                     height:h
+                                                                                  mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = usage;
+        return [dev_ newTextureWithDescriptor:td];
+      };
+      sl.made = tex(MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+      sl.real = tex(MTLTextureUsageShaderRead);
+      if (!sl.made || !sl.real) {
+        WarnF("gfx: frame generation's ring could not be made: frames shown from the encoding thread\n");
+        fg_ring_failed_ = true;
+        return false;
+      }
+    }
+    fg_ring_w_ = w;
+    fg_ring_h_ = h;
+    return true;
+  }
+
+  // The recording thread's: the ring for a frame of w x h into *s (left
+  // without it if it cannot be made).
+  void FgRing(NSUInteger w, NSUInteger h, FgShow* s) {
+    if (!EnsureFgRing(w, h)) return;
+    s->ring = true;
+    for (int i = 0; i < kFgRing; i++) {
+      s->ring_made[i] = fg_ring_[i].made;
+      s->ring_real[i] = fg_ring_[i].real;
+    }
+  }
+
+  // Show's, under frame generation: the frame (and the one made before
+  // it) into a ring slot, handed to the presenting thread.
+  void FgShowRing(const FgShow& fg, __unsafe_unretained id<MTLTexture> front, int bw, int bh, int pw, int ph,
+                  double t_present, bool scene) {
+    const uint64_t wait_t0 = perf_.load(std::memory_order_relaxed) ? NowNs() : 0;
+    dispatch_semaphore_wait(fg_ring_free_, DISPATCH_TIME_FOREVER);
+    if (wait_t0) show_wait_ns_.fetch_add(NowNs() - wait_t0, std::memory_order_relaxed);
+    const int k = fg_ring_next_;
+    fg_ring_next_ = (fg_ring_next_ + 1) % kFgRing;
+    FgJob job;
+    job.real = fg.ring_real[k];
+    if (fg.make && FgEncode(fg, front, fg.ring_made[k])) job.made = fg.ring_made[k];
+    if (fg_debug_ == 2 && job.made) {
+      job.real = job.made;  // (only the made frames: each in the real one's place too)
+    } else {
+      id<MTLBlitCommandEncoder> bl = TimedBlit(cmd_, "fg present copy");
+      [bl copyFromTexture:front toTexture:job.real];
+      [bl endEncoding];
+    }
+    [cmd_ encodeSignalEvent:fg_event_ value:++fg_event_value_];
+    job.event = fg_event_value_;
+    job.bw = bw, job.bh = bh, job.pw = pw, job.ph = ph;
+    job.t_present = t_present;
+    job.refresh = MinFrameDuration();
+    int lw = 0, lh = 0;
+    SDL_GetWindowSize(window_, &lw, &lh);
+    job.point_scale = lw > 0 ? std::max(1.f, float(pw) / float(lw)) : 1.f;
+    job.scene = scene;
+    job.frees_frame = pace_present_;
+    frame_drawable_ = pace_present_;  // (the presenting thread frees the frame's slot: EncodeEndFrame)
+    {
+      std::lock_guard<std::mutex> l(fg_job_mu_);
+      fg_jobs_.push_back(job);
+    }
+    fg_job_cv_.notify_one();
+    NotePresentation({bw, bh, pw, ph, FitRect(bw, bh, pw, ph)});
+  }
+
+  void FgPresenterMain() {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    for (;;) {
+      FgJob job;
+      {
+        std::unique_lock<std::mutex> l(fg_job_mu_);
+        fg_job_cv_.wait(l, [&] { return !fg_jobs_.empty(); });
+        job = fg_jobs_.front();
+        fg_jobs_.pop_front();
+      }
+      if (job.stop) return;
+      @autoreleasepool {
+        // The ring slot is free once the GPU has read it in every command
+        // buffer that did (or at once if none did): a count of them, and
+        // one for this thread until both are committed.
+        auto left = std::make_shared<std::atomic<int>>(1);
+        dispatch_semaphore_t ring = fg_ring_free_;
+        auto release = [left, ring] {
+          if (left->fetch_sub(1) == 1) dispatch_semaphore_signal(ring);
+        };
+        if (job.made) FgPresent(job, job.made, false, left, release);
+        const bool shown = FgPresent(job, job.real, true, left, release);
+        if (!shown && job.frees_frame) dispatch_semaphore_signal(frames_free_);
+        release();
+      }
+    }
+  }
+
+  // The presenting thread's: `tex` into the next drawable, presented a
+  // refresh after the last, committed at once: the made frame must not
+  // wait for the real one's drawable, which the display frees a refresh
+  // later in full screen (the made frame then missed its refresh, and
+  // every frame took three: 20 fps). `left` counts the command buffers
+  // still to read the ring slot; `release` ends one. False with no
+  // drawable.
+  bool FgPresent(const FgJob& job, __unsafe_unretained id<MTLTexture> tex, bool real,
+                 const std::shared_ptr<std::atomic<int>>& left, const std::function<void()>& release) {
+    const uint64_t wait_t0 = NowNs();
+    id<CAMetalDrawable> drawable = [layer_ nextDrawable];
+    fg_present_wait_ns_.fetch_add(NowNs() - wait_t0, std::memory_order_relaxed);
+    if (!drawable) {
+      fg_no_drawable_.fetch_add(1, std::memory_order_relaxed);
+      if (real) FrameLogLine("s 0");
+      return false;
+    }
+    id<MTLCommandBuffer> cb = [fg_queue_ commandBuffer];
+    [cb encodeWaitForEvent:fg_event_ value:job.event];
+    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = drawable.texture;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+    const Rect r = FitRect(job.bw, job.bh, job.pw, job.ph);
+    const bool same = r.right - r.left == job.bw && r.bottom - r.top == job.bh;
+    DrawQuadWith(e, fg_quad_pipe_, tex, 0, float(job.bw), float(job.bh), {0, 0, job.bw, job.bh}, float(job.pw),
+                 float(job.ph), r, !same, output_curve_);
+    DrawAchievementOverlay(e, job.pw, job.ph, job.point_scale, job.scene, fg_alpha_pipe_);
+    [e endEncoding];
+    std::mutex* mu = &shown_mu_;
+    std::vector<double>* shown = &shown_;
+    std::vector<double>* latency = &latency_;
+    dispatch_semaphore_t slot = real && job.frees_frame ? frames_free_ : nullptr;
+    std::atomic<uint64_t>* fg_shown = &fg_shown_;
+    std::atomic<uint64_t>* fg_dropped = &fg_dropped_;
+    const double t_present = job.t_present;
+    [drawable addPresentedHandler:^(id<MTLDrawable> shown_drawable) {
+      if (slot) dispatch_semaphore_signal(slot);  // RECOMP_PACE_PRESENT
+      const double t = shown_drawable.presentedTime;
+      if (real) FrameLogLine("s %.4f", t);
+      if (t <= 0) {  // dropped
+        fg_dropped->fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+      if (!real) fg_shown->fetch_add(1, std::memory_order_relaxed);
+      std::lock_guard<std::mutex> l(*mu);
+      shown->push_back(t);
+      if (real && t_present > 0 && t > t_present) latency->push_back((t - t_present) * 1e3);
+    }];
+    [cb presentDrawable:drawable afterMinimumDuration:job.refresh * 0.9];
+    left->fetch_add(1);
+    std::function<void()> done = release;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+      done();
+    }];
+    [cb commit];
+    return true;
+  }
+
+  void StopFgPresenter() {
+    if (!fg_presenter_.joinable()) return;
+    {
+      std::lock_guard<std::mutex> l(fg_job_mu_);
+      FgJob stop;
+      stop.stop = true;
+      fg_jobs_.push_back(stop);
+    }
+    fg_job_cv_.notify_one();
+    fg_presenter_.join();
+  }
+  std::atomic<uint64_t> fg_present_wait_ns_{0};  // the presenting thread's waits for a drawable
+  std::atomic<uint64_t> fg_no_drawable_{0}, fg_dropped_{0};  // its frames without a drawable; not shown
+
+  // Every 5 s, on the recording thread at Present: what frame generation
+  // did (the game's frames, those made and shown, and why others were not).
+  void FgReport() {
+    const uint64_t now = NowNs();
+    if (!fg_report_ns_) fg_report_ns_ = now;
+    if (now - fg_report_ns_ < 5000000000ull) return;
+    if (fg_eval_) {
+      std::lock_guard<std::mutex> l(ev_mu_);
+      if (ev_frames_) {
+        // PSNR (dB) over all pixels, and over those where motion matters.
+        auto psnr = [&](double sum, double n) { return n > 0 && sum > 0 ? 10.0 * std::log10(3.0 * n / sum) : 0.0; };
+        const double n = double(ev_px_), nm = ev_sum_[12], no = ev_sum_[13];
+        std::fprintf(stderr,
+                     "gfx: frame generation judged on %llu frames, PSNR dB (moving %.1f%% of the pixels; refined "
+                     "%.2f%%): refined motion %.2f (%.2f; %.2f), camera's motion %.2f (%.2f; %.2f), the frames' mean "
+                     "%.2f (%.2f; %.2f), the earlier frame repeated %.2f (%.2f; %.2f)\n",
+                     (unsigned long long)ev_frames_, 100.0 * nm / n, 100.0 * no / n, psnr(ev_sum_[0], n),
+                     psnr(ev_sum_[4], nm), psnr(ev_sum_[8], no), psnr(ev_sum_[1], n), psnr(ev_sum_[5], nm),
+                     psnr(ev_sum_[9], no), psnr(ev_sum_[2], n), psnr(ev_sum_[6], nm), psnr(ev_sum_[10], no),
+                     psnr(ev_sum_[3], n), psnr(ev_sum_[7], nm), psnr(ev_sum_[11], no));
+      }
+      for (double& v : ev_sum_) v = 0;
+      ev_frames_ = ev_px_ = 0;
+    }
+    const double secs = double(now - fg_report_ns_) * 1e-9;
+    fg_report_ns_ = now;
+    uint64_t c[size_t(FrameGenPlanner::Skip::Count)];
+    fg_planner_.TakeCounts(c);
+    uint64_t frames = 0;
+    for (uint64_t v : c) frames += v;
+    const uint64_t made = fg_made_.exchange(0), shown = fg_shown_.exchange(0);
+    const double wait_ms = double(fg_present_wait_ns_.exchange(0)) * 1e-6;
+    const uint64_t no_drawable = fg_no_drawable_.exchange(0), dropped = fg_dropped_.exchange(0);
+    using Skip = FrameGenPlanner::Skip;
+    std::fprintf(stderr,
+                 "gfx: frame generation: %.1f game frames/s, %.1f made/s, %.1f made shown/s; not made: %llu without a "
+                 "scene, %llu after one without, %llu at a cut, %llu after a gap; presenting thread: %.1f ms a "
+                 "frame waiting for drawables, %llu without one, %llu dropped\n",
+                 double(frames) / secs, double(made) / secs, double(shown) / secs,
+                 (unsigned long long)c[size_t(Skip::NoScene)], (unsigned long long)c[size_t(Skip::NoLast)],
+                 (unsigned long long)c[size_t(Skip::Cut)], (unsigned long long)c[size_t(Skip::Gap)],
+                 frames ? wait_ms / double(frames) : 0.0, (unsigned long long)no_drawable,
+                 (unsigned long long)dropped);
+  }
+  uint64_t fg_report_ns_ = 0;
+
+  // The game's frames a second at most, where the device paces them
+  // (frame generation: half the display's refresh rate); 0: no limit.
+  double PresentRateLimit() const override { return fg_on_ && !fg_failed_ ? fg_rate_limit_ : 0; }
 
   // One refresh at the display's highest rate, in seconds.
   double MinFrameDuration() {
@@ -9615,6 +11021,62 @@ void main() {
   bool scaler_failed_ = false, fx_reset_ = true;
   id<MTLTexture> motion_tex_ = nil, fx_depth_ = nil, fx_out_ = nil;
   id<MTLRenderPipelineState> motion_pipe_ = nil;
+  // Frame generation (RECOMP_FRAMEGEN, frame_gen.h; FgCapture, FgPlan,
+  // FgEncode).
+  bool fg_on_ = false;       // Init: asked for, and MetalFX has the interpolator
+  bool fg_failed_ = false;   // it could not be made: off from then on
+  int fg_debug_ = 0;         // RECOMP_FRAMEGEN_DEBUG: 1 the HUD tinted, 2 only made frames
+  bool fg_matrices_ = false; // RECOMP_FRAMEGEN_MATRICES=1: the camera's matrices to MetalFX too
+  bool fg_refine_ = true;    // FgRefine (RECOMP_FRAMEGEN_REFINE=0: off)
+  float fg_scale_ = 0;       // RECOMP_FRAMEGEN_SCALE (0: auto)
+  // The frames' pixels at most with RECOMP_FRAMEGEN_SCALE=auto: MetalFX's
+  // interpolation takes ~5.6 ms a megapixel on an M1 (7.4 at 1440x900,
+  // 12.9 at 1920x1200), which with the game's frame has to fit in two
+  // refreshes.
+  static constexpr double kFgAutoPixels = 1440.0 * 900.0;
+  NSUInteger fg_bb_w_ = 0, fg_bb_h_ = 0;  // the back buffer's size the textures are for
+  id<MTLTexture> fg_hudref_ = nil;  // scaled: this frame's scene before the HUD at full size
+  id<MTLComputePipelineState> fg_down_pipe_ = nil;
+  // FgRefine's: the scenes' luma at half and a quarter of the size, the
+  // blocks' motion (fg_scene_'s index each), whether they hold a frame's;
+  // the motion handed to MetalFX.
+  id<MTLComputePipelineState> fg_luma_pipe_ = nil, fg_block_pipe_ = nil, fg_pick_pipe_ = nil;
+  id<MTLTexture> fg_lh_[3] = {}, fg_lq_[3] = {}, fg_blk_[3] = {}, fg_motion_ref_ = nil;
+  bool fg_luma_ok_[3] = {}, fg_blk_ok_[3] = {};
+  // FgEval's (RECOMP_FRAMEGEN_EVAL): three scenes (fg_scene_) in turn, the
+  // camera of the two frames before, whether the last one was a cut.
+  bool fg_eval_ = false;
+  int FgScenes() const { return fg_eval_ ? 3 : 2; }
+  id<MTLComputePipelineState> fg_eval_pipe_ = nil;
+  double ev_vp_[2][16] = {};
+  int ev_n_ = 0;
+  bool ev_cut_ = false, ev_phase_ = true, ev_reset_ = true;
+  float ev_dt_ = 0;
+  double ev_t_[2] = {};
+  std::mutex ev_mu_;
+  double ev_sum_[14] = {};  // fg_eval_cs's sums over the frames judged
+  uint64_t ev_frames_ = 0, ev_px_ = 0;
+  double fg_rate_limit_ = 0; // PresentRateLimit's
+  id fg_interp_ = nil;       // id<MTLFXFrameInterpolator> (EnsureFg)
+  NSUInteger fg_in_w_ = 0, fg_in_h_ = 0, fg_out_w_ = 0, fg_out_h_ = 0;
+  id<MTLTexture> fg_scene_[3] = {};  // presented frames' scenes before the HUD, in turn (FgScenes)
+  id<MTLTexture> fg_motion_ = nil, fg_depth_ = nil;  // the newest one's camera motion and depth
+  id<MTLTexture> fg_out_ = nil, fg_composed_ = nil;  // the made frame; with the HUD over it
+  id<MTLComputePipelineState> fg_compose_pipe_ = nil, fg_hud_pipe_ = nil;
+  int fg_write_ = 0;          // the fg_scene_ the next capture writes
+  bool fg_remade_ = false;    // made anew since the last capture: no history
+  int fg_last_scene_ = -1;    // the fg_scene_ of the last presented frame (-1: none taken)
+  // This frame's capture (FgCapture), until its Present (FgPlan).
+  struct FgFrame {
+    bool valid = false, cut = false, reversed = false;
+    bool refined = false;  // its motion is FgRefine's (fg_motion_ref_)
+    int scene = 0;
+    uint32_t w = 0, h = 0;
+    FrameGenCamera cam;
+    float view[16] = {}, proj[16] = {};
+  } fg_frame_;
+  FrameGenPlanner fg_planner_;
+  std::atomic<uint64_t> fg_made_{0}, fg_shown_{0};  // frames made (FgEncode); shown (their handlers)
   id<MTLComputePipelineState> taa_pipe_ = nil, rcas_pipe_ = nil;  // EnsureTaa; EnsureSharpen
   float sharpness_ = 0.5f;  // RECOMP_SHARPNESS
   OutputCurve output_curve_;  // RECOMP_OUTPUT_CURVE

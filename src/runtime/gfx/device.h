@@ -503,6 +503,11 @@ class Device {
   // GPU time per presented frame, in ms, averaged over the frames the GPU
   // finished since the last call; negative if the backend cannot tell.
   virtual double TakeGpuFrameMs() { return -1; }
+  // The most frames a second the game may present, where the device sets
+  // a limit of its own (frame generation: half the display's refresh, a
+  // made frame shown after each); 0: none. The front end's frame limiter
+  // takes the lower of this and its own.
+  virtual double PresentRateLimit() const { return 0; }
   // Memory the GPU allocations take, in bytes (-1: unknown).
   virtual int64_t GpuAllocatedBytes() const { return -1; }
   // What the GPU allocations are, for the FPS report (empty: not known).

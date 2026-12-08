@@ -109,12 +109,17 @@ void PresentFrame(gfx::Device& dev, int w, int h) {
   }();
   dev.Present();
   // <ID>_FPS_LIMIT=n: at most n frames a second (the next frame starts no
-  // sooner than 1/n s after the last one did).
-  static const double limit_ns = [] {
+  // sooner than 1/n s after the last one did); lower where the device
+  // paces the frames itself (gfx::Device::PresentRateLimit: frame
+  // generation).
+  static const double env_fps = [] {
     const char* e = Env("FPS_LIMIT");
     const double n = e ? std::atof(e) : 0.0;
-    return n > 0 ? 1e9 / n : 0.0;
+    return n > 0 ? n : 0.0;
   }();
+  double fps = env_fps;
+  if (const double dev_fps = dev.PresentRateLimit(); dev_fps > 0 && (fps <= 0 || dev_fps < fps)) fps = dev_fps;
+  const double limit_ns = fps > 0 ? 1e9 / fps : 0.0;
   if (limit_ns > 0) {
     static Uint64 next = 0;
     Uint64 now = SDL_GetTicksNS();

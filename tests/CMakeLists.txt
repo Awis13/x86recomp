@@ -121,6 +121,13 @@ target_include_directories(camera_vote_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_compile_features(camera_vote_test PRIVATE cxx_std_20)
 add_test(NAME camera_vote COMMAND camera_vote_test)
 
+# frame_gen_test: frame generation's camera numbers, made frames' size and
+# planner (runtime/gfx/frame_gen.h); portable.
+add_executable(frame_gen_test frame_gen_test.cpp)
+target_include_directories(frame_gen_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(frame_gen_test PRIVATE cxx_std_20)
+add_test(NAME frame_gen COMMAND frame_gen_test)
+
 # rt_light_list_test: the frame's local lights from the recording side to
 # the encoding side (runtime/gfx/rt_light_list.h): each frame in flight its
 # own list, none without a call, the last call winning, the cap and the

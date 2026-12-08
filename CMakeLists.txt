@@ -275,7 +275,8 @@ if(APPLE)
     TARGET_DIRECTORY recomp_gfx PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-std=c++20")
   target_link_libraries(recomp_gfx PRIVATE "-framework Metal" "-framework MetalFX"
                         "-framework QuartzCore" "-framework Foundation" "-framework AVFoundation"
-                        "-framework CoreMedia" "-framework CoreVideo")
+                        "-framework CoreMedia" "-framework CoreVideo"
+                        "-framework CoreGraphics" "-framework ImageIO")  # (frame generation's dumps)
   if(RECOMP_IOS)
     target_link_libraries(recomp_gfx PRIVATE "-framework UIKit")
   else()
