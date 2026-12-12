@@ -860,6 +860,9 @@ class Device {
   // Places whose forward draws trace no lamp ray
   // (gfx::SetRtPlainPlaces).
   virtual void SetRtPlainPlaces(const float* places, size_t count) { (void)places, (void)count; }
+  // Optional temporal inputs. The lighting boundary is also useful without rays.
+  virtual void SetReactiveMask(bool) {}
+  virtual bool WantsLightingBoundary() const { return false; }
 };
 
 // Whether the device made last traces shadows (RayShadow): ray tracing on,
