@@ -248,6 +248,10 @@ struct GameConfig {
     uint32_t base = 0;  // the lifter's --base for it; 0 = preferred base
   };
   std::vector<LiftedDll> lifted_dlls;
+
+  // Optional dynamic geometry tags from a vertex or pixel shader's
+  // bytecode. Zero means unknown. Nonzero groups never match one another.
+  uint8_t (*motion_group)(const std::vector<uint32_t>& tokens) = nullptr;
 };
 
 // The running game's configuration (valid once RunProcess has started).

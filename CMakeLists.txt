@@ -261,13 +261,13 @@ if(APPLE)
   # (gfx/rt_denoise.h). prewarm.mm: PrewarmCaches (gfx/prewarm.h), for
   # launchers.
   target_sources(recomp_gfx PRIVATE src/runtime/gfx/metal_device.mm src/runtime/gfx/metal_archive.mm
-                 src/runtime/gfx/prewarm.mm src/runtime/gfx/rt_scene.mm
+                 src/runtime/gfx/prewarm.mm src/runtime/gfx/rt_scene.mm src/runtime/gfx/temporal_motion.mm
                  src/runtime/gfx/rt_alpha.mm src/runtime/gfx/rt_shadow.mm src/runtime/gfx/rt_reflection.mm
                  src/runtime/gfx/rt_forward_reflection.mm src/runtime/gfx/rt_denoise.mm
                  src/runtime/gfx/rt_accumulate.mm src/runtime/gfx/rt_many_lights.mm src/runtime/gfx/rt_occlusion.mm src/runtime/gfx/rt_fog.mm
                  src/runtime/gfx/flight_recorder.mm)
   set_source_files_properties(src/runtime/gfx/metal_device.mm src/runtime/gfx/metal_archive.mm
-    src/runtime/gfx/prewarm.mm src/runtime/gfx/rt_scene.mm
+    src/runtime/gfx/prewarm.mm src/runtime/gfx/rt_scene.mm src/runtime/gfx/temporal_motion.mm
     src/runtime/gfx/rt_alpha.mm src/runtime/gfx/rt_shadow.mm src/runtime/gfx/rt_reflection.mm
     src/runtime/gfx/rt_forward_reflection.mm src/runtime/gfx/rt_denoise.mm src/runtime/gfx/rt_accumulate.mm
     src/runtime/gfx/rt_many_lights.mm src/runtime/gfx/rt_occlusion.mm src/runtime/gfx/rt_fog.mm

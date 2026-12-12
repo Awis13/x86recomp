@@ -445,6 +445,7 @@ struct ShaderDraw {
   // Drawn once per instance (instancing); streams of stride 0 then hold
   // the instance's data.
   bool instanced = false;
+  uint8_t motion_group = 0;  // optional tag from the port
   // Constant registers: float c (vs 256, ps 224), int i (16 x 4), bool b
   // (16).
   const float (*vs_float)[4] = nullptr;
@@ -861,7 +862,7 @@ class Device {
   // (gfx::SetRtPlainPlaces).
   virtual void SetRtPlainPlaces(const float* places, size_t count) { (void)places, (void)count; }
   // Optional temporal inputs. The lighting boundary is also useful without rays.
-  virtual void SetReactiveMask(bool) {}
+  virtual void SetTemporalInputs(bool /*reactive*/, bool /*motion*/, bool /*sampling*/, int /*world_register*/) {}
   virtual bool WantsLightingBoundary() const { return false; }
 };
 
