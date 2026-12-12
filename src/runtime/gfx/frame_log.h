@@ -15,6 +15,12 @@
 //        a frame presented (the render thread, at Present): the device's
 //        frame serial, ms since the last one, its draws, render passes and
 //        recorded ops
+//   m <serial> <captured> <vertices> <matched> <unmatched> <ambiguous> <dropped>
+//     <pack_failed> <reference> <capture_ms> <match_ms>
+//        optional temporal object diagnostics. Ambiguous is a subset of
+//        unmatched. Dropped counts draws beyond the GPU or index budget.
+//        Reference indicates a current lighting snapshot. Timings are CPU
+//        recording, including vertex capture setup and match/index upload.
 //   g <serial> <gpu_busy_ms> <gpu_start_s> <gpu_end_s>
 //        the GPU finished frame <serial>: its busy time, with that of the
 //        parts a readback cut off before its Present (the work its "q"

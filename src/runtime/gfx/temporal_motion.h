@@ -5,6 +5,7 @@
 #import <Metal/Metal.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <unordered_map>
 #include <vector>
@@ -66,6 +67,10 @@ struct TemporalSampling {
 
 class TemporalMotion {
  public:
+  struct Stats {
+    uint32_t draws = 0, vertices = 0, matched = 0, ambiguous = 0, dropped = 0;
+  };
+  const Stats& Counters() const { return stats_; }
   struct Pose {
     float origin[3];  // used only for disambiguating instances
     uint64_t shader;
@@ -90,6 +95,7 @@ class TemporalMotion {
     __unsafe_unretained id<MTLDepthStencilState> equal = nil;
     const Draw* draws = nullptr;
     size_t index_offset = 0, count = 0;
+    bool mask_only = false;
     id<MTLBuffer> Measure(id<MTLCommandBuffer> cmd) const;
     void Encode(id<MTLRenderCommandEncoder> e, bool measure = false) const;
   };
@@ -101,29 +107,45 @@ class TemporalMotion {
   // With a mask, mark unmatched visible surfaces without touching their camera vectors.
   size_t Match(bool reset, bool mark_missing = false);
   size_t IndexBytes() const { return indices_.size() * sizeof(uint32_t); }
-  size_t DrawBytes() const { return draws_.size() * sizeof(Draw); }
-  Batch Pack(bool masked, id<MTLBuffer> buffer, size_t offset, void* cpu) const;
+  // Transfer CPU draw records to the caller's frame slot. Only indices
+  // belong in the write-combined upload arena.
+  Batch Pack(bool masked, id<MTLBuffer> buffer, size_t offset, std::vector<Draw>& commands, bool mask_only = false);
   void EndFrame();
 
  private:
   static constexpr uint32_t kVertices = 262144, kTriangles = 393216, kDraws = 2048;
-  struct Instance {
+  struct Key {
     RtMeshKey mesh;
+    uint64_t shader;
+    uint8_t group;
+    bool skinned;
+    bool operator==(const Key&) const = default;
+  };
+  struct Hash {
+    size_t operator()(const Key& k) const { return RtMeshKeyHash{}(k.mesh) ^ k.shader ^ (k.group << 1) ^ k.skinned; }
+  };
+  struct Instance {
     Pose pose;
     Draw draw;
-    int next;
+  };
+  static constexpr unsigned kGroup = 8;
+  struct Group {
+    std::array<unsigned, kGroup> indices;
+    unsigned count = 0;
+    bool incomplete = false;
   };
   struct Frame {
     id<MTLBuffer> positions = nil;
-    std::unordered_map<RtMeshKey, int, RtMeshKeyHash> heads;
+    std::unordered_map<Key, Group, Hash> groups;
     std::vector<Instance> instances;
-    int Nearest(const Instance& query) const;
   } frames_[2];
-  id<MTLRenderPipelineState> pipes_[3] = {};
+  void Assign(const Group& current, const Group& old);
+  Stats stats_;
+  id<MTLRenderPipelineState> pipes_[4] = {};
   id<MTLDepthStencilState> equal_ = nil;
   std::vector<uint32_t> indices_;
   std::vector<Draw> draws_;
-  uint32_t vertices_ = 0, current_ = 0;
+  uint32_t current_ = 0;
   bool matched_ = false;
 };
 

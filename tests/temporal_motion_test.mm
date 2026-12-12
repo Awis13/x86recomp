@@ -36,8 +36,10 @@ void History(TemporalMotion& m, id<MTLDevice> dev) {
   Add(m, .1f);
   Check(m.Match(false) == 2, "two reordered instances");
   auto buf = [dev newBufferWithLength:1024 options:MTLResourceStorageModeShared];
-  auto batch = m.Pack(false, buf, 0, buf.contents);
-  Check(batch.count == 2 && batch.draws[0].previous == 3 && batch.draws[1].previous == 0, "reciprocal pairing");
+  std::vector<TemporalMotion::Draw> commands;
+  Check(!m.Pack(false, buf, 1020, commands).count, "reject short index upload");
+  auto batch = m.Pack(false, buf, 0, commands);
+  Check(batch.count == 2 && batch.draws[0].previous == 3 && batch.draws[1].previous == 0, "pairing independent of draw order");
   m.EndFrame();
   Add(m, 2);
   Check(!m.Match(false), "equidistant instances");
@@ -75,11 +77,32 @@ void History(TemporalMotion& m, id<MTLDevice> dev) {
   huge.vertex_count = 3;
   triangle.primitives = 1u << 28;
   Check(!m.Add(huge, triangle, {}, {}).buf, "triangle budget");
+  Check(m.Counters().dropped == 2 && !m.Counters().draws, "count rejected geometry separately");
+  m.EndFrame();
+  // Same number captured, different part dropped. Neither direction
+  // across a budget-limited group is a reliable match.
+  Add(m, 0);
+  m.Match(true);
+  m.EndFrame();
+  Add(m, 2);
+  huge.vertex_count = (1u << 18) - 3;
+  triangle.primitives = 1;
+  Check(m.Add(huge, triangle, {}, {}).buf && !Add(m, 0).buf, "partial group at the vertex budget");
+  Check(!m.Match(false) && m.Counters().ambiguous == 1, "reject incomplete current group");
+  m.EndFrame();
+  Add(m, 0);
+  Check(!m.Match(false) && m.Counters().ambiguous == 1, "reject incomplete previous group");
   m.EndFrame();
 }
 
-void Render(TemporalMotion& m, id<MTLCommandQueue> queue, int mode, bool masked, bool occluded, bool behind,
-            bool deform, bool missing = false) {
+struct Case {
+  int mode = 0;
+  bool masked = true, occluded = false, behind = false, deform = false, missing = false;
+  bool offscreen = false, mask_only = false, stationary = false, excessive = false;
+};
+
+void Render(TemporalMotion& m, id<MTLCommandQueue> queue, Case scenario) {
+  const auto [mode, masked, occluded, behind, deform, missing, offscreen, mask_only, stationary, excessive] = scenario;
   id<MTLDevice> dev = queue.device;
   id<MTLCommandBuffer> cmd = [queue commandBuffer];
   auto tex = [&](MTLPixelFormat format) {
@@ -105,7 +128,13 @@ void Render(TemporalMotion& m, id<MTLCommandQueue> queue, int mode, bool masked,
       for (auto& v : p) {
         v[0] -= .25f;
         v[1] += .125f;
+        if (stationary) {
+          v[0] += .375f;  // leave the same +.0625 UV shift as the camera
+          v[1] -= .125f;
+        }
         if (behind) v[3] = -1;
+        if (excessive) v[0] -= 1.f;
+        if (offscreen) v[0] -= .749f;  // x=-1.011 with |mv.x| < 0.5 at pixel 16
       }
       if (deform) p[1][0] += .5f;
     }
@@ -120,9 +149,10 @@ void Render(TemporalMotion& m, id<MTLCommandQueue> queue, int mode, bool masked,
   upload(Add(m, 1, 1, deform, mode), false);
   Check(m.Match(missing, masked) == 1, "triangle match or fallback");
   auto storage = [dev newBufferWithLength:1024 options:MTLResourceStorageModeShared];
-  auto batch = m.Pack(masked, storage, 16, static_cast<uint8_t*>(storage.contents) + 16);
+  std::vector<TemporalMotion::Draw> commands;
+  auto batch = m.Pack(masked, storage, 16, commands, mask_only);
   auto motion = tex(MTLPixelFormatRG16Float), mask = tex(MTLPixelFormatR8Unorm);
-  auto scene = depth(occluded ? .125f : .25f), reference = depth(missing ? .25f : .7f);
+  auto scene = depth(occluded ? .125f : .25f), reference = depth((missing || behind || offscreen || excessive || mask_only) ? .25f : .7f);
   auto rp = [MTLRenderPassDescriptor renderPassDescriptor];
   rp.colorAttachments[0].texture = motion;
   rp.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -170,13 +200,17 @@ void Render(TemporalMotion& m, id<MTLCommandQueue> queue, int mode, bool masked,
   [cmd waitUntilCompleted];
   Check(cmd.status == MTLCommandBufferStatusCompleted, "GPU completed");
   const auto* v = static_cast<const _Float16*>(read.contents);
-  bool valid = !behind && !occluded && !missing;
+  const bool valid = !behind && !excessive && !occluded && !missing && !mask_only;
   // Pixel 16's centre in NDC is 1/32, before raster shifts x = -.012.
   float x = -.125f + (deform ? .25f * (1.f - .012f) / 4.f : 0);
-  Check(std::abs(float(v[0]) - (valid ? x : .0625f)) < .0002f &&
+  if (offscreen) x = -.4995f;
+  // One RG16Float step near |mv| = .5 is 1/4096.
+  Check(std::abs(float(v[0]) - (valid ? x : .0625f)) <= 1.f / 4096 &&
         std::abs(float(v[1]) - (valid ? -.0625f : 0)) < .0002f, "previous - current UV, no jitter");
-  if (masked)
-    Check(static_cast<const uint8_t*>(read.contents)[256] == (valid ? 0 : 255), "only visible valid motion clears mask");
+  if (masked) {
+    bool reactive = behind || excessive || occluded || missing || offscreen || (mask_only && !stationary);
+    Check(static_cast<const uint8_t*>(read.contents)[256] == (reactive ? 255 : 0), "per-pixel history validity");
+  }
   m.EndFrame();
 }
 }  // namespace
@@ -191,13 +225,40 @@ int main() {
     Check(TemporalSampling(1).phases == 8 && TemporalSampling(.67f).phases == 18 &&
           TemporalSampling(.5f).phases == 32 && TemporalSampling(.5f).bias == -1, "scale-aware sampling");
     History(motion, device);
+    Add(motion, 0);
+    Add(motion, 2.7f);
+    motion.Match(true);
+    motion.EndFrame();
+    Add(motion, 2.f);
+    Add(motion, 4.7f);
+    motion.Match(false, true);
+    auto storage = [device newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+    std::vector<TemporalMotion::Draw> commands;
+    auto batch = motion.Pack(true, storage, 0, commands);
+    Check(batch.count == 2 && batch.draws[0].previous == 0 && batch.draws[1].previous == 3,
+          "shared mesh moved more than half the part spacing");
+    motion.EndFrame();
+    Add(motion, 3);
+    Add(motion, 3.0001f);
+    Check(!motion.Match(false) && motion.Counters().ambiguous == 2, "reject near-tied global assignments");
+    motion.EndFrame();
+    for (int i = 0; i < 2; ++i) {
+      for (int j = 0; j < 9; ++j) Add(motion, float(j));
+      Check(motion.Match(false, true) == 9 && !motion.Counters().matched, "large groups fall back");
+      motion.EndFrame();
+    }
     auto queue = [device newCommandQueue];
-    Render(motion, queue, 0, false, false, false, false);
-    Render(motion, queue, 1, true, false, false, false);
-    Render(motion, queue, 2, true, false, false, true);
-    Render(motion, queue, 2, true, true, false, false);
-    Render(motion, queue, 0, true, false, true, true);
-    Render(motion, queue, 2, true, false, false, true, true);
+    Render(motion, queue, {.masked = false});
+    Render(motion, queue, {.mode = 1});
+    Render(motion, queue, {.mode = 2, .deform = true});
+    Render(motion, queue, {.mode = 2, .occluded = true});
+    Render(motion, queue, {.behind = true, .deform = true});
+    Render(motion, queue, {.mode = 2, .deform = true, .missing = true});
+    Render(motion, queue, {.offscreen = true});
+    Render(motion, queue, {.excessive = true});
+    Render(motion, queue, {.mask_only = true});
+    Render(motion, queue, {.mask_only = true, .stationary = true});
+    Render(motion, queue, {.behind = true, .mask_only = true});
     return failures != 0;
   }
 }

@@ -1,5 +1,6 @@
 #include "runtime/gfx/temporal_motion.h"
 
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -21,18 +22,29 @@ vertex Varyings replay(uint i [[vertex_id]], device const float4* now [[buffer(0
   float4 pos(p.x + p.w * (r.pixel.x + r.pixel.z), p.y - p.w * (r.pixel.y + r.pixel.w), z, p.w);
   return {pos, p, old[i]};
 }
-inline float2 velocity(Varyings f) {
-  // Perspective interpolation first, then divide. A point behind the
-  // previous camera or beyond its image has no usable history.
-  if (!(f.old.w > 1e-5f && f.now.w > 1e-5f)) discard_fragment();
+// A matched triangle can still have pixels without usable history.
+// Fetch the underlying camera field from the same tile so those pixels
+// can retain it and set the mask even on pre-lighting geometry.
+struct Out { float2 mv [[color(0)]]; float reactive [[color(1)]]; };
+inline Out velocity(Varyings f, float2 camera) {
+  if (!(f.old.w > 1e-5f && f.now.w > 1e-5f)) return {camera, 1.f};
   float2 old = f.old.xy / f.old.w;
   float2 mv = (old - f.now.xy / f.now.w) * float2(.5f, -.5f);
-  if (!all(abs(old) <= 1.f) || !all(abs(mv) < .5f)) discard_fragment();
-  return mv;
+  if (!all(abs(mv) < .5f)) return {camera, 1.f};
+  return {mv, all(abs(old) <= 1.f) ? 0.f : 1.f};
 }
-fragment float2 motion(Varyings f [[stage_in]]) { return velocity(f); }
-struct Out { float2 mv [[color(0)]]; float reactive [[color(1)]]; };
-fragment Out masked(Varyings f [[stage_in]]) { return {velocity(f), 0.f}; }
+fragment float2 motion(Varyings f [[stage_in]], float2 camera [[color(0)]]) {
+  return velocity(f, camera).mv;
+}
+fragment Out masked(Varyings f [[stage_in]], float2 camera [[color(0)]]) {
+  return velocity(f, camera);
+}
+fragment Out reactive(Varyings f [[stage_in]], float2 camera [[color(0)]],
+                      constant float2& pixel [[buffer(1)]]) {
+  Out result = velocity(f, camera);
+  float2 delta = (result.mv - camera) / pixel;
+  return {camera, dot(delta, delta) > .25f ? 1.f : result.reactive};
+}
 fragment Out mark() { return {float2(0), 1.f}; }
 )";
 }  // namespace
@@ -40,10 +52,11 @@ fragment Out mark() { return {float2(0), 1.f}; }
 bool TemporalMotion::Init(id<MTLDevice> device) {
   NSError* error = nil;
   auto lib = [device newLibraryWithSource:@(kMotion) options:nil error:&error];
-  for (int i = 0; i < 3; ++i) {
+  NSString* names[] = {@"motion", @"masked", @"mark", @"reactive"};
+  for (int i = 0; i < 4; ++i) {
     auto pd = [MTLRenderPipelineDescriptor new];
     pd.vertexFunction = [lib newFunctionWithName:@"replay"];
-    pd.fragmentFunction = [lib newFunctionWithName:i == 2 ? @"mark" : i ? @"masked" : @"motion"];
+    pd.fragmentFunction = [lib newFunctionWithName:names[i]];
     if (i == 2) pd.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatRG16Float;
     if (i) pd.colorAttachments[1].pixelFormat = MTLPixelFormatR8Unorm;
@@ -68,83 +81,141 @@ bool TemporalMotion::Init(id<MTLDevice> device) {
 RtCaptureSlot TemporalMotion::Add(const RtMeshKey& key, const RtGeometry& geometry, const Pose& pose,
                                   const Raster& raster) {
   auto& frame = frames_[current_];
-  if (matched_ || frame.instances.size() >= kDraws || !key.vertex_count || key.vertex_count > kVertices - vertices_ ||
-      !geometry.primitives || geometry.primitives > kTriangles - indices_.size() / 3)
+  if (matched_ || !key.vertex_count || !geometry.primitives) return {};
+  const Key id{key, pose.shader, pose.group, pose.skinned};
+  if (stats_.draws >= kDraws || key.vertex_count > kVertices - stats_.vertices ||
+      geometry.primitives > kTriangles - indices_.size() / 3) {
+    // A partial group in either frame can give a false one-to-one
+    // match when the order changes. The remaining budget only shrinks.
+    auto it = frame.groups.find(id);
+    if (it != frame.groups.end()) it->second.incomplete = true;
+    ++stats_.dropped;
     return {};
+  }
   for (float v : pose.origin)
     if (!std::isfinite(v)) return {};
   uint32_t first = uint32_t(indices_.size());
   indices_.resize(first + 3 * geometry.primitives);
   RtTriangles(geometry, key.min_index, indices_.data() + first);
-  int& head = frame.heads.try_emplace(key, -1).first->second;
-  Draw d{raster, first, 3 * geometry.primitives, vertices_, 0, pose.group};
-  frame.instances.push_back({key, pose, d, head});
-  head = int(frame.instances.size() - 1);
-  vertices_ += key.vertex_count;
+  Group& group = frame.groups[id];
+  if (group.count < kGroup) group.indices[group.count] = stats_.draws;
+  ++group.count;
+  Draw d{raster, first, 3 * geometry.primitives, stats_.vertices, UINT32_MAX, pose.group};
+  frame.instances.push_back({pose, d});
+  ++stats_.draws;
+  stats_.vertices += key.vertex_count;
   return {frame.positions, size_t(d.current) * 16, 0};
 }
 
-// Require reciprocal nearest neighbours. Repeated meshes drawn in a
-// different order are common. Ties and teleports retain the camera field.
-int TemporalMotion::Frame::Nearest(const Instance& q) const {
-  auto it = heads.find(q.mesh);
-  if (it == heads.end()) return -1;
-  int match = -1;
-  // At most six world units between frames. Reject close ties as well.
-  constexpr float kReach = 6.f;
-  float best = kReach * kReach, second = INFINITY;
-  for (int i = it->second; i >= 0; i = instances[i].next) {
-    const Pose& p = instances[i].pose;
-    if (p.shader != q.pose.shader || p.skinned != q.pose.skinned || p.group != q.pose.group) continue;
-    float d2 = 0;
-    for (int j = 0; j < 3; j++) {
-      float delta = q.pose.origin[j] - p.origin[j];
-      d2 += delta * delta;
-    }
-    if (d2 < best) {
-      second = best;
-      best = d2;
-      match = i;
-    } else if (d2 < second) second = d2;
+// Minimize total squared travel, not the distance of each individual
+// part. If identical parts move by more than half their spacing, a local
+// nearest neighbour can be the wrong part even for a reciprocal match.
+void TemporalMotion::Assign(const Group& current, const Group& old) {
+  const unsigned n = current.count;
+  if (current.incomplete || old.incomplete || n != old.count || n > kGroup) {
+    stats_.ambiguous += n;
+    return;
   }
-  return second - best > 1e-4f ? match : -1;
+  auto& now = frames_[current_].instances;
+  const auto& prev = frames_[current_ ^ 1].instances;
+  auto distance = [&](unsigned i, unsigned j) {
+    const auto& a = now[current.indices[i]].pose;
+    const auto& b = prev[old.indices[j]].pose;
+    float sum = 0;
+    for (int k = 0; k < 3; ++k) {
+      float delta = a.origin[k] - b.origin[k];
+      sum += delta * delta;
+    }
+    return sum;
+  };
+  constexpr float kReach2 = 6.f * 6.f;
+  if (n == 1) {
+    if (distance(0, 0) <= kReach2)
+      now[current.indices[0]].draw.previous = prev[old.indices[0]].draw.current;
+    return;
+  }
+  // Each subset of old instances retains the two cheapest paths, so
+  // near-ties can be rejected without enumerating permutations. Three
+  // bits per entry encode the best path. At most 256 states.
+  struct Cost {
+    float best, second;
+    unsigned path;
+  } dp[1u << kGroup];
+  dp[0] = {0, INFINITY, 0};
+  const unsigned end = (1u << n) - 1;
+  for (unsigned set = 1; set <= end; ++set) {
+    unsigned i = std::popcount(set) - 1;
+    Cost& c = dp[set];
+    c = {INFINITY, INFINITY, 0};
+    for (unsigned bits = set; bits; bits &= bits - 1) {
+      unsigned j = std::countr_zero(bits);
+      float d = distance(i, j);
+      if (d > kReach2) continue;
+      const Cost& prefix = dp[set ^ (1u << j)];
+      float cost = prefix.best + d;
+      if (cost < c.best) {
+        c.second = std::min(c.best, prefix.second + d);
+        c.best = cost;
+        c.path = prefix.path | (j << (3 * i));
+      } else {
+        c.second = std::min(c.second, cost);
+      }
+    }
+  }
+  const Cost& result = dp[end];
+  if (!std::isfinite(result.best)) return;
+  if (result.second - result.best <= std::max(.0025f, result.best * .01f)) {
+    stats_.ambiguous += n;
+    return;
+  }
+  for (unsigned i = 0; i < n; ++i) {
+    unsigned j = (result.path >> (3 * i)) & 7;
+    now[current.indices[i]].draw.previous = prev[old.indices[j]].draw.current;
+  }
 }
 
 size_t TemporalMotion::Match(bool reset, bool mark_missing) {
   draws_.clear();
   matched_ = true;
-  if (reset && !mark_missing) return 0;
-  const Frame& now = frames_[current_];
+  stats_.matched = stats_.ambiguous = 0;
+  auto& now = frames_[current_];
   const Frame& old = frames_[current_ ^ 1];
-  for (int i = 0; i < int(now.instances.size()); ++i) {
-    const Instance& a = now.instances[i];
-    int j = reset ? -1 : old.Nearest(a);
-    const bool valid = j >= 0 && now.Nearest(old.instances[j]) == i;
-    if (!valid && !mark_missing) continue;
-    draws_.push_back(a.draw);
-    draws_.back().previous = valid ? old.instances[j].draw.current : UINT32_MAX;
+  for (auto& a : now.instances) a.draw.previous = UINT32_MAX;
+  if (!reset) {
+    for (const auto& [key, group] : now.groups) {
+      auto it = old.groups.find(key);
+      if (it != old.groups.end()) Assign(group, it->second);
+    }
+  }
+  for (const auto& a : now.instances) {
+    const bool valid = a.draw.previous != UINT32_MAX;
+    stats_.matched += valid;
+    if (valid || mark_missing) draws_.push_back(a.draw);
   }
   return draws_.size();
 }
 
-TemporalMotion::Batch TemporalMotion::Pack(bool masked, id<MTLBuffer> buffer, size_t offset, void* cpu) const {
-  if (!buffer || !cpu || draws_.empty()) return {};
-  std::memcpy(cpu, draws_.data(), DrawBytes());
-  std::memcpy(static_cast<uint8_t*>(cpu) + DrawBytes(), indices_.data(), IndexBytes());
-  return {frames_[current_].positions, frames_[current_ ^ 1].positions, buffer, pipes_[masked], pipes_[2], equal_,
-          static_cast<const Draw*>(cpu), offset + DrawBytes(), draws_.size()};
+TemporalMotion::Batch TemporalMotion::Pack(bool masked, id<MTLBuffer> buffer, size_t offset,
+                                           std::vector<Draw>& commands, bool mask_only) {
+  if (!buffer || !buffer.contents || draws_.empty() || offset > buffer.length ||
+      IndexBytes() > buffer.length - offset || (mask_only && !masked)) return {};
+  std::memcpy(static_cast<uint8_t*>(buffer.contents) + offset, indices_.data(), IndexBytes());
+  commands.swap(draws_);
+  draws_.clear();
+  return {frames_[current_].positions, frames_[current_ ^ 1].positions, buffer, pipes_[mask_only ? 3 : int(masked)],
+          pipes_[2], equal_, commands.data(), offset, commands.size(), mask_only};
 }
 
 void TemporalMotion::EndFrame() {
   current_ ^= 1;
   frames_[current_].instances.clear();
-  frames_[current_].heads.clear();
+  frames_[current_].groups.clear();
   if (!matched_) {  // skipped composite or missing camera
     frames_[current_ ^ 1].instances.clear();
-    frames_[current_ ^ 1].heads.clear();
+    frames_[current_ ^ 1].groups.clear();
   }
   matched_ = false;
-  vertices_ = 0;
+  stats_ = {};
   indices_.clear();
   draws_.clear();
 }
@@ -179,6 +250,7 @@ void TemporalMotion::Batch::Encode(id<MTLRenderCommandEncoder> e, bool measure) 
     const bool missing = d.previous == UINT32_MAX;
     [e setRenderPipelineState:missing ? mark : pipe];
     [e setCullMode:d.raster.cull];
+    if (mask_only && !missing) [e setFragmentBytes:d.raster.pixel length:sizeof(float) * 2 atIndex:1];
     [e setVertexBuffer:now offset:d.current * 16 atIndex:0];
     if (missing) [e setVertexBuffer:now offset:d.current * 16 atIndex:1];
     else [e setVertexBuffer:old offset:d.previous * 16 atIndex:1];
