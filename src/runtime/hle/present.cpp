@@ -329,8 +329,12 @@ std::unique_ptr<gfx::Device> CreateGfxDevice(SDL_Window* w) {
   if (const char* e = Env("RT_OCCLUSION"); e && *e == '0') rt.occlusion_radius = 0.0f;
   rt.bounce_distance = Game().ray_occlusion_consumer ? Game().ray_bounce_distance : 0.0f;
   if (rt.mode != RayTracing::Mode::Off) d->SetRayTracing(rt);
-  if (const char* e = Env("MFX_REACTIVE"); e && *e == '1' && Game().ray_denoise_consumer)
-    d->SetReactiveMask(true);
+  auto enabled = [](const char* name) {
+    const char* e = Env(name);
+    return e && *e == '1';
+  };
+  d->SetTemporalInputs(enabled("MFX_REACTIVE"), enabled("OBJECT_MOTION"), enabled("MFX_SAMPLING"),
+                       Game().world_register);
   // <ID>_NO_BC=1: DXT decoded on upload, as on a GPU without BC sampling.
   if (const char* e = Env("NO_BC"); e && *e == '1') d->DecodeDxtOnUpload();
   return d;

@@ -282,6 +282,10 @@ struct GameConfig {
   // The host directory relative LiftedDll::file names are below (an app's
   // resources, say). Empty: the game directory.
   std::string lifted_dll_dir;
+
+  // Optional dynamic geometry tags from a vertex or pixel shader's
+  // bytecode. Zero means unknown. Nonzero groups never match one another.
+  uint8_t (*motion_group)(const std::vector<uint32_t>& tokens) = nullptr;
 };
 
 // The running game's configuration (valid once RunProcess has started).

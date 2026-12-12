@@ -790,6 +790,8 @@ uint32_t CreateShader(Ctx& c, bool pixel) {
   s->pixel = pixel;
   s->tokens = ReadFunction(Arg(c, 1));
   if (const auto fix = recomp::Game().shader_tokens) fix(s->tokens);
+  if (const auto group = recomp::Game().motion_group; group && Dev(c)->gfx->WantsLightingBoundary())
+    s->motion_group = group(s->tokens);
   // A pixel shader that reads the traced shadow mask (the game's hook says
   // which), while shadows are traced.
   gfx::RayShadow shadow;

@@ -1,0 +1,130 @@
+#pragma once
+// Temporal motion from the actual output of vertex shaders. The capture
+// buffers contain clip positions before pixel-centre adjustment and jitter.
+// No ray tracing or particular consumer of the motion field is required.
+#import <Metal/Metal.h>
+
+#include <algorithm>
+#include <cmath>
+#include <unordered_map>
+#include <vector>
+
+#include "runtime/gfx/rt_scene.h"
+
+namespace recomp::gfx {
+
+inline constexpr const char* kTemporalCameraMsl = R"(
+#include <metal_stdlib>
+using namespace metal;
+// A triangle over the whole target; uv 0..1 from the top left.
+struct TriOut { float4 pos [[position]]; float2 uv; };
+vertex TriOut tri_vs(uint vid [[vertex_id]]) {
+  float2 t = float2((vid << 1) & 2, vid & 2);
+  TriOut o;
+  o.pos = float4(t * 2.0 - 1.0, 0.0, 1.0);
+  o.uv = float2(t.x, 1.0 - t.y);
+  return o;
+}
+// Motion from the camera alone: each pixel's point (from its depth) where
+// the last frame's camera saw it, in texture coordinates (previous - now).
+// m: this frame's clip space (the depth as stored) to the last frame's.
+// The depth is copied in the same pass (MetalFX's depth input: the
+// scene's own may have stencil).
+struct MotionOut { float2 mv [[color(0)]]; float d [[depth(any)]]; };
+inline MotionOut camera_motion(TriOut in, float d, constant float4x4& m) {
+  float4 prev = m * float4(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0, d, 1.0);
+  float2 p = prev.xy / prev.w;
+  MotionOut o;
+  o.mv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5) - in.uv;
+  o.d = d;
+  return o;
+}
+fragment MotionOut motion_fs(TriOut in [[stage_in]], depth2d<float> depth [[texture(0)]],
+                             constant float4x4& m [[buffer(0)]]) {
+  return camera_motion(in, depth.read(uint2(in.pos.xy)), m);
+}
+struct MaskedMotionOut { float2 mv [[color(0)]]; float reactive [[color(1)]]; float d [[depth(any)]]; };
+fragment MaskedMotionOut masked_motion_fs(TriOut in [[stage_in]], depth2d<float> depth [[texture(0)]],
+                                          depth2d<float> reference [[texture(1)]], constant float4x4& m [[buffer(0)]]) {
+  uint2 xy = uint2(in.pos.xy);
+  MotionOut o = camera_motion(in, depth.read(xy), m);
+  return {o.mv, reference.read(xy) != o.d ? 1.f : 0.f, o.d};
+}
+)";
+
+struct TemporalSampling {
+  int phases = 16;
+  float bias = 0;
+  TemporalSampling() = default;
+  explicit TemporalSampling(float scale) {
+    if (!std::isfinite(scale)) return;
+    scale = std::clamp(scale, .25f, 1.f);
+    phases = int(std::lround(8.f / (scale * scale)));
+    bias = std::log2(scale);
+  }
+};
+
+class TemporalMotion {
+ public:
+  struct Pose {
+    float origin[3];  // used only for disambiguating instances
+    uint64_t shader;
+    bool skinned;
+    uint8_t group = 0;
+  };
+  struct Raster {
+    float pixel[4];  // VsState::pixel
+    float depth[4];  // VsState::depth.xyz, depth mode
+    MTLCullMode cull;
+  };
+  struct Draw {
+    Raster raster;
+    uint32_t first_index, count, current, previous;
+    uint8_t group;
+  };
+  // Immutable for the encoding thread. The two position buffers are
+  // GPU-only; ordered command buffers serialize writes after previous reads.
+  struct Batch {
+    __unsafe_unretained id<MTLBuffer> now = nil, old = nil, indices = nil;
+    __unsafe_unretained id<MTLRenderPipelineState> pipe = nil, mark = nil;
+    __unsafe_unretained id<MTLDepthStencilState> equal = nil;
+    const Draw* draws = nullptr;
+    size_t index_offset = 0, count = 0;
+    id<MTLBuffer> Measure(id<MTLCommandBuffer> cmd) const;
+    void Encode(id<MTLRenderCommandEncoder> e, bool measure = false) const;
+  };
+
+  bool Init(id<MTLDevice> device);
+  RtCaptureSlot Add(const RtMeshKey& key, const RtGeometry& geometry, const Pose& pose, const Raster& raster);
+  // Match only the immediately preceding presented frame. Reset frames
+  // still collect positions for the next one.
+  // With a mask, mark unmatched visible surfaces without touching their camera vectors.
+  size_t Match(bool reset, bool mark_missing = false);
+  size_t IndexBytes() const { return indices_.size() * sizeof(uint32_t); }
+  size_t DrawBytes() const { return draws_.size() * sizeof(Draw); }
+  Batch Pack(bool masked, id<MTLBuffer> buffer, size_t offset, void* cpu) const;
+  void EndFrame();
+
+ private:
+  static constexpr uint32_t kVertices = 262144, kTriangles = 393216, kDraws = 2048;
+  struct Instance {
+    RtMeshKey mesh;
+    Pose pose;
+    Draw draw;
+    int next;
+  };
+  struct Frame {
+    id<MTLBuffer> positions = nil;
+    std::unordered_map<RtMeshKey, int, RtMeshKeyHash> heads;
+    std::vector<Instance> instances;
+    int Nearest(const Instance& query) const;
+  } frames_[2];
+  id<MTLRenderPipelineState> pipes_[3] = {};
+  id<MTLDepthStencilState> equal_ = nil;
+  std::vector<uint32_t> indices_;
+  std::vector<Draw> draws_;
+  uint32_t vertices_ = 0, current_ = 0;
+  bool matched_ = false;
+};
+
+}  // namespace recomp::gfx
