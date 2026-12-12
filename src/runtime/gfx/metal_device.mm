@@ -344,15 +344,24 @@ fragment DepthOut depth_copy_fs(TriOut in [[stage_in]], depth2d<float> src [[tex
 // The depth is copied in the same pass (MetalFX's depth input: the
 // scene's own may have stencil).
 struct MotionOut { float2 mv [[color(0)]]; float d [[depth(any)]]; };
-fragment MotionOut motion_fs(TriOut in [[stage_in]], depth2d<float> depth [[texture(0)]],
-                             constant float4x4& m [[buffer(0)]]) {
-  float d = depth.read(uint2(in.pos.xy));
+inline MotionOut camera_motion(TriOut in, float d, constant float4x4& m) {
   float4 prev = m * float4(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0, d, 1.0);
   float2 p = prev.xy / prev.w;
   MotionOut o;
   o.mv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5) - in.uv;
   o.d = d;
   return o;
+}
+fragment MotionOut motion_fs(TriOut in [[stage_in]], depth2d<float> depth [[texture(0)]],
+                             constant float4x4& m [[buffer(0)]]) {
+  return camera_motion(in, depth.read(uint2(in.pos.xy)), m);
+}
+struct MaskedMotionOut { float2 mv [[color(0)]]; float reactive [[color(1)]]; float d [[depth(any)]]; };
+fragment MaskedMotionOut masked_motion_fs(TriOut in [[stage_in]], depth2d<float> depth [[texture(0)]],
+                                          depth2d<float> reference [[texture(1)]], constant float4x4& m [[buffer(0)]]) {
+  uint2 xy = uint2(in.pos.xy);
+  MotionOut o = camera_motion(in, depth.read(xy), m);
+  return {o.mv, reference.read(xy) != o.d ? 1.f : 0.f, o.d};
 }
 
 // Temporal antialiasing (RECOMP_UPSCALER=taa), one pass at the back
@@ -2035,6 +2044,17 @@ class MetalDevice final : public Device {
     if (rt_world_ < 0) WarnF("gfx: ray tracing: the game's world matrix register is not known: no draw is taken\n");
   }
 
+  void SetReactiveMask(bool enabled) override {
+    std::lock_guard<std::recursive_mutex> l(mu_);
+    if (@available(macOS 14.4, iOS 17.4, tvOS 27.1, *))
+      reactive_ = enabled && upscaler_ == Upscaler::MetalFX;
+  }
+
+  bool WantsLightingBoundary() const override {
+    std::lock_guard<std::recursive_mutex> l(mu_);
+    return reactive_;
+  }
+
   bool TracksBufferContents() const override {
     std::lock_guard<std::recursive_mutex> l(mu_);
     return rt_ != nullptr;
@@ -2149,9 +2169,8 @@ class MetalDevice final : public Device {
   void SetRayDenoise(ShaderId sid, const RayDenoise& d) override {
     std::lock_guard<std::recursive_mutex> l(mu_);
     auto it = shaders_.find(sid);
-    // (Without the denoiser, the post-processing's inputs only: where the
-    // reflections keep the lit scene for their screen-space march.)
-    if ((!denoiser_ && !(reflector_ && d.post_input)) || it == shaders_.end() ||
+    // Reflections use post inputs. Temporal scaling uses the start of lighting.
+    if ((!denoiser_ && !(d.post_input ? bool(reflector_) : WantsLightingBoundary())) || it == shaders_.end() ||
         it->second.stage != hlsl::Stage::Pixel)
       return;
     Shader& sh = it->second;
@@ -2892,6 +2911,7 @@ class MetalDevice final : public Device {
     // The lit scene's guides at the lighting, its denoise before the
     // post-processing reads it (compute work, as the traces).
     if (dn_on_ && (ps.denoise_guides || ps.denoise_input)) DenoiseAt(d, ps);
+    if (ps.denoise_guides && reactive_ && !lighting_seen_) TemporalLighting();
     ShaderId ps_id = (ps.varyings & ~vs.varyings) ? PixelShaderFor(d.ps, pit->second, vs.varyings) : d.ps;
     // Whether the draw needs the pass's depth buffer attached (BareDraw): it
     // tests or writes depth or stencil, or its pixel shader may have ray
@@ -5496,6 +5516,31 @@ class MetalDevice final : public Device {
     [e endEncoding];
   }
 
+  // Keep the depth at deferred lighting. Later depth writes identify
+  // forward surfaces for which camera-only reprojection is unreliable.
+  // Never reuse a snapshot from another frame or another depth buffer.
+  void TemporalLighting() {
+    id<MTLTexture> depth = scene_depth_;
+    if (!depth || !HaveCamera() || !pass_.targets || pass_.color[0].width != depth.width ||
+        pass_.color[0].height != depth.height || !(depth.usage & MTLTextureUsageShaderRead))
+      return;
+    if (reference_.width != depth.width || reference_.height != depth.height) {
+      auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                   width:depth.width height:depth.height mipmapped:NO];
+      td.storageMode = MTLStorageModePrivate;
+      td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+      if (reference_) Keep(reference_);
+      reference_ = [dev_ newTextureWithDescriptor:td];
+      if (!reference_) return;
+    }
+    end_why_ = PassWhy::Compute;
+    if (RtShadowSettlesClear(clear_flags_, depth == pass_.depth)) Settle();
+    EndEncoders();
+    EnsureFrame();
+    CopyDepth(depth, reference_);
+    lighting_seen_ = depth;
+  }
+
   // The upscaler for low_color_'s size to the back buffer's, and its
   // inputs' textures. False if MetalFX cannot (bilinear then). It writes
   // into the back buffer itself where that allows (made so for MetalFX),
@@ -5517,7 +5562,36 @@ class MetalDevice final : public Device {
       sd.inputHeight = ih;
       sd.outputWidth = NSUInteger(bb_w_);
       sd.outputHeight = NSUInteger(bb_h_);
-      id<MTLFXTemporalScaler> sc = [sd newTemporalScalerWithDevice:dev_];
+      id<MTLFXTemporalScaler> sc = nil;
+      if (reactive_tex_) Keep(reactive_tex_);
+      reactive_tex_ = nil;
+      if (@available(macOS 14.4, iOS 17.4, tvOS 27.1, *)) {
+        if (reactive_) {
+          sd.reactiveMaskTextureEnabled = YES;
+          sd.reactiveMaskTextureFormat = MTLPixelFormatR8Unorm;
+          sc = [sd newTemporalScalerWithDevice:dev_];
+          if (sc) {
+            auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                                         width:iw height:ih mipmapped:NO];
+            td.storageMode = MTLStorageModePrivate;
+            MTLTextureUsage usage;
+            if (@available(macOS 27.0, iOS 27.0, tvOS 27.1, *))
+              usage = sc.reactiveMaskTextureUsage;
+            else
+              usage = sc.reactiveTextureUsage;
+            td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | usage;
+            reactive_tex_ = [dev_ newTextureWithDescriptor:td];
+          }
+          if (!reactive_tex_) {
+            WarnF("gfx: MetalFX reactive mask unavailable, continuing without it\n");
+            sd.reactiveMaskTextureEnabled = NO;
+            sd.reactiveMaskTextureFormat = MTLPixelFormatInvalid;
+            sc = nil;
+            reactive_ = false;
+          }
+        }
+      }
+      if (!sc) sc = [sd newTemporalScalerWithDevice:dev_];
       if (!sc) {
         WarnF("gfx: MetalFX temporal scaler %lux%lu -> %dx%d unavailable: bilinear\n", (unsigned long)iw,
               (unsigned long)ih, bb_w_, bb_h_);
@@ -5547,7 +5621,7 @@ class MetalDevice final : public Device {
       if (RcasActive(sharpness_) || (backbuffer_.usage & sc.outputTextureUsage) != sc.outputTextureUsage)
         fx_out_ = tex(MTLPixelFormatBGRA8Unorm, NSUInteger(bb_w_), NSUInteger(bb_h_),
                       MTLTextureUsageShaderRead | sc.outputTextureUsage);
-      EnsureMotionPipe();
+      EnsureMotionPipe(reactive_tex_ != nil);
       fx_reset_ = true;
       std::fprintf(stderr, "gfx: MetalFX temporal scaler %lux%lu -> %dx%d%s\n", (unsigned long)iw,
                    (unsigned long)ih, bb_w_, bb_h_, fx_out_ && !RcasActive(sharpness_) ? " (then copied)" : "");
@@ -5560,16 +5634,19 @@ class MetalDevice final : public Device {
 
   // The pass making the camera's motion and a Depth32Float copy of the
   // scene's depth (motion_fs), for MetalFX's scalers.
-  void EnsureMotionPipe() {
-    if (motion_pipe_) return;
+  void EnsureMotionPipe(bool masked = false) {
+    if (masked ? masked_pipe_ : motion_pipe_) return;
     MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
     pd.vertexFunction = [internal_lib_ newFunctionWithName:@"tri_vs"];
-    pd.fragmentFunction = [internal_lib_ newFunctionWithName:@"motion_fs"];
+    pd.fragmentFunction = [internal_lib_ newFunctionWithName:masked ? @"masked_motion_fs" : @"motion_fs"];
+    if (masked) pd.colorAttachments[1].pixelFormat = MTLPixelFormatR8Unorm;
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatRG16Float;
     pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
     NSError* err = nil;
-    motion_pipe_ = [dev_ newRenderPipelineStateWithDescriptor:pd error:&err];
-    if (!motion_pipe_) FatalF("gfx: motion pipeline: %s", err.localizedDescription.UTF8String);
+    auto pipe = [dev_ newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!pipe) FatalF("gfx: motion pipeline: %s", err.localizedDescription.UTF8String);
+    if (masked) masked_pipe_ = pipe;
+    else motion_pipe_ = pipe;
   }
 
   // MetalFX's spatial scaler for low_color_'s size to the back buffer's,
@@ -5902,7 +5979,12 @@ void main() {
       const bool reset = CameraMotion(mm.v, reversed);
       __unsafe_unretained id<MTLTexture> depth = scene_depth_, motion = motion_tex_, fxd = fx_depth_,
                                          out = fx_out_ ? fx_out_ : back;
-      __unsafe_unretained id<MTLRenderPipelineState> mp = motion_pipe_;
+      __unsafe_unretained id<MTLTexture> mask = reactive_tex_, ref = lighting_seen_ == depth ? reference_ : depth;
+      __unsafe_unretained id<MTLRenderPipelineState> mp = mask ? masked_pipe_ : motion_pipe_;
+      if (mask && ref != depth && !mask_reported_) {
+        std::fprintf(stderr, "gfx: MetalFX reactive mask active with lighting depth\n");
+        mask_reported_ = true;
+      }
       __unsafe_unretained id<MTLDepthStencilState> ds = depth_copy_ds_;
       __unsafe_unretained id<MTLFXTemporalScaler> sc = scaler_;
       const float jx = jitter_[0] * jitter_sign_[0], jy = jitter_[1] * jitter_sign_[1];
@@ -5911,6 +5993,11 @@ void main() {
       Rec([=, this] {
         // Motion, and the depth MetalFX takes, in one pass.
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        if (mask) {
+          rp.colorAttachments[1].texture = mask;
+          rp.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+          rp.colorAttachments[1].storeAction = MTLStoreActionStore;
+        }
         rp.colorAttachments[0].texture = motion;
         rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -5921,12 +6008,16 @@ void main() {
         [e setRenderPipelineState:mp];
         [e setDepthStencilState:ds];
         [e setFragmentTexture:depth atIndex:0];
+        if (mask) [e setFragmentTexture:ref atIndex:1];
         [e setFragmentBytes:mm.v length:sizeof mm.v atIndex:0];
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [e endEncoding];
         sc.colorTexture = low;
         sc.depthTexture = fxd;
         sc.motionTexture = motion;
+        if (@available(macOS 14.4, iOS 17.4, tvOS 27.1, *)) {
+          if (mask) sc.reactiveMaskTexture = mask;
+        }
         sc.outputTexture = out;
         sc.jitterOffsetX = jx;
         sc.jitterOffsetY = jy;
@@ -6041,6 +6132,7 @@ void main() {
     refl_keep_done_ = false;
     if (upscaler_ == Upscaler::Off) return;
     if (frame_scene_ && !composited_ && pass_.low) Composite();  // never covered: as it is
+    lighting_seen_ = nil;
     if (have_vp_) std::memcpy(vp_prev_, vp_cur_, sizeof vp_cur_);
     have_prev_ = have_vp_ && composited_;
     have_vp_ = false;
@@ -9614,7 +9706,10 @@ void main() {
   bool spatial_failed_ = false;
   bool scaler_failed_ = false, fx_reset_ = true;
   id<MTLTexture> motion_tex_ = nil, fx_depth_ = nil, fx_out_ = nil;
-  id<MTLRenderPipelineState> motion_pipe_ = nil;
+  bool reactive_ = false, mask_reported_ = false;
+  __unsafe_unretained id<MTLTexture> lighting_seen_ = nil;
+  id<MTLTexture> reference_ = nil, reactive_tex_ = nil;
+  id<MTLRenderPipelineState> motion_pipe_ = nil, masked_pipe_ = nil;
   id<MTLComputePipelineState> taa_pipe_ = nil, rcas_pipe_ = nil;  // EnsureTaa; EnsureSharpen
   float sharpness_ = 0.5f;  // RECOMP_SHARPNESS
   OutputCurve output_curve_;  // RECOMP_OUTPUT_CURVE
