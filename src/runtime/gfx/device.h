@@ -609,6 +609,8 @@ class Device {
                          const Rect& src_rect, const Rect& dst_rect) = 0;
   virtual void ReadBackFront(const Rect& r, void* dst, uint32_t pitch,
                              Format fmt) = 0;
+  // Diagnostic companion to a screenshot, immediately after ReadBackFront.
+  virtual void SaveMotion(const char* /*path*/) {}
   // Shows the front buffer as it is now.
   virtual void PresentFront() = 0;
 
