@@ -30,6 +30,15 @@ void SetRtPlainPlaces(const float* places, size_t count) {
   if (Device* d = g_light_device.Get()) d->SetRtPlainPlaces(places, count);
 }
 
+namespace {
+thread_local DrawOwner t_owner;
+std::atomic<bool> g_owners{false};
+}  // namespace
+void SetDrawOwner(DrawOwner owner) { t_owner = owner; }
+DrawOwner CurrentDrawOwner() { return t_owner; }
+bool WantsDrawOwners() { return g_owners.load(std::memory_order_acquire); }
+void NoteDrawOwners(bool on) { g_owners.store(on, std::memory_order_release); }
+
 bool RayTracedShadows() { return g_ray_shadows.load(std::memory_order_acquire); }
 
 namespace {

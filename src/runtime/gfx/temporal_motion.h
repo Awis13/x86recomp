@@ -69,6 +69,7 @@ class TemporalMotion {
  public:
   struct Stats {
     uint32_t draws = 0, vertices = 0, matched = 0, ambiguous = 0, dropped = 0;
+    uint32_t owned = 0;  // captured draws with an owner (gfx::DrawOwner)
   };
   const Stats& Counters() const { return stats_; }
   struct Pose {
@@ -76,6 +77,9 @@ class TemporalMotion {
     uint64_t shader;
     bool skinned;
     uint8_t group = 0;
+    // Draws pair only within one owner (0: those without one). Parts an
+    // owner draws more than once (a vehicle's wheels) still pair by place.
+    uint64_t owner = 0;
   };
   struct Raster {
     float pixel[4];  // VsState::pixel
@@ -119,10 +123,13 @@ class TemporalMotion {
     uint64_t shader;
     uint8_t group;
     bool skinned;
+    uint64_t owner;
     bool operator==(const Key&) const = default;
   };
   struct Hash {
-    size_t operator()(const Key& k) const { return RtMeshKeyHash{}(k.mesh) ^ k.shader ^ (k.group << 1) ^ k.skinned; }
+    size_t operator()(const Key& k) const {
+      return RtMeshKeyHash{}(k.mesh) ^ k.shader ^ (k.group << 1) ^ k.skinned ^ (k.owner * 0x9E3779B97F4A7C15ull);
+    }
   };
   struct Instance {
     Pose pose;

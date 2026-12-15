@@ -15,14 +15,15 @@ void Check(bool ok, const char* name) {
   }
 }
 
-RtCaptureSlot Add(TemporalMotion& m, float x, unsigned version = 1, bool skinned = false, int mode = 0) {
+RtCaptureSlot Add(TemporalMotion& m, float x, unsigned version = 1, bool skinned = false, int mode = 0,
+                  uint64_t owner = 0) {
   RtMeshKey k;
   k.vertex_version = version;
   k.vertex_count = 3;
   k.primitives = 1;
   RtGeometry g;
   g.primitives = 1;
-  TemporalMotion::Pose pose{{x, 0, 0}, 123, skinned};
+  TemporalMotion::Pose pose{{x, 0, 0}, 123, skinned, 0, owner};
   TemporalMotion::Raster raster{{1.f / 32, 1.f / 32, .012f, -.017f}, {.5f, .25f, 0, float(mode)}, MTLCullModeNone};
   return m.Add(k, g, pose, raster);
 }
@@ -92,6 +93,96 @@ void History(TemporalMotion& m, id<MTLDevice> dev) {
   m.EndFrame();
   Add(m, 0);
   Check(!m.Match(false) && m.Counters().ambiguous == 1, "reject incomplete previous group");
+  m.EndFrame();
+}
+
+// Owners keep identical meshes of different objects apart, where the
+// cheapest assignment by place pairs them wrongly (two of one model
+// passing each other) or gives up (more than a group's worth).
+void Owners(TemporalMotion& m, id<MTLDevice> dev) {
+  auto buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+  std::vector<TemporalMotion::Draw> commands;
+  Add(m, 0);
+  Add(m, 3);
+  m.Match(true);
+  m.EndFrame();
+  Add(m, 3);
+  Add(m, 0);
+  m.Match(false);
+  auto batch = m.Pack(false, buf, 0, commands);
+  Check(batch.count == 2 && batch.draws[0].previous == 3 && batch.draws[1].previous == 0,
+        "without owners, crossing objects pair by place");
+  m.EndFrame();
+  Add(m, 0, 1, false, 0, 1);
+  Add(m, 3, 1, false, 0, 2);
+  m.Match(true);
+  m.EndFrame();
+  Add(m, 3, 1, false, 0, 1);
+  Add(m, 0, 1, false, 0, 2);
+  Check(m.Match(false) == 2 && m.Counters().owned == 2, "owned instances match");
+  batch = m.Pack(false, buf, 0, commands);
+  Check(batch.count == 2 && batch.draws[0].previous == 0 && batch.draws[1].previous == 3,
+        "crossing objects pair by owner");
+  m.EndFrame();
+  Add(m, 3, 1, false, 0, 1);
+  m.Match(false);
+  m.EndFrame();
+  Add(m, 3);
+  Check(!m.Match(false), "an owned draw never pairs with an unowned one");
+  m.EndFrame();
+  Add(m, 3, 1, false, 0, 1);
+  m.Match(true);
+  m.EndFrame();
+  Add(m, 3, 1, false, 0, 2);
+  Check(!m.Match(false), "nor with another owner's");
+  m.EndFrame();
+  // A crowd of one model: no group exceeds the assignment's limit.
+  for (int frame = 0; frame < 2; ++frame) {
+    for (int j = 0; j < 12; ++j) Add(m, float(j) * .5f + frame * .25f, 1, true, 0, 100 + j);
+    Check(m.Match(frame == 0) == (frame ? 12u : 0u) && m.Counters().ambiguous == 0, "owned crowd");
+    m.EndFrame();
+  }
+  // Two wheels of one owner still pair by place, whatever the order.
+  Add(m, 0, 1, false, 0, 7);
+  Add(m, 2.7f, 1, false, 0, 7);
+  m.Match(true);
+  m.EndFrame();
+  Add(m, 4.7f, 1, false, 0, 7);
+  Add(m, 2.f, 1, false, 0, 7);
+  m.Match(false);
+  batch = m.Pack(false, buf, 0, commands);
+  Check(batch.count == 2 && batch.draws[0].previous == 3 && batch.draws[1].previous == 0,
+        "an owner's repeated parts");
+  m.EndFrame();
+  // Parts placed outside the world register share its origin: one owner's
+  // keep their order, anyone else's stay ambiguous.
+  for (uint64_t owner : {uint64_t(0), uint64_t(8)}) {
+    for (int frame = 0; frame < 2; ++frame) {
+      for (int j = 0; j < 4; ++j) Add(m, 0, 1, false, 0, owner);
+      m.Match(frame == 0);
+      if (frame) {
+        batch = m.Pack(false, buf, 0, commands);
+        if (owner)
+          Check(m.Counters().matched == 4 && batch.count == 4 && batch.draws[0].previous == 0 &&
+                    batch.draws[1].previous == 3 && batch.draws[2].previous == 6 && batch.draws[3].previous == 9,
+                "one owner's coincident parts keep their order");
+        else
+          Check(!m.Counters().matched && m.Counters().ambiguous == 4, "unowned coincident parts");
+      }
+      m.EndFrame();
+    }
+  }
+  // An owner's order is no excuse for a costlier pairing: a near tie where
+  // keeping the order would cost more stays ambiguous.
+  Add(m, 0, 1, false, 0, 9);
+  Add(m, 1, 1, false, 0, 9);
+  Add(m, 2, 1, false, 0, 9);
+  m.Match(true);
+  m.EndFrame();
+  Add(m, 2, 1, false, 0, 9);
+  Add(m, 1, 1, false, 0, 9);
+  Add(m, 1, 1, false, 0, 9);
+  Check(!m.Match(false) && m.Counters().ambiguous == 3, "order only among the cheapest");
   m.EndFrame();
 }
 
@@ -225,6 +316,7 @@ int main() {
     Check(TemporalSampling(1).phases == 8 && TemporalSampling(.67f).phases == 18 &&
           TemporalSampling(.5f).phases == 32 && TemporalSampling(.5f).bias == -1, "scale-aware sampling");
     History(motion, device);
+    Owners(motion, device);
     Add(motion, 0);
     Add(motion, 2.7f);
     motion.Match(true);
