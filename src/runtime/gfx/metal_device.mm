@@ -1542,6 +1542,12 @@ class MetalDevice final : public Device {
           std::fwrite(&scene_header_, 1, sizeof scene_header_, output);
           std::fwrite(scene.contents, 1, scene.length, output);
           std::fclose(output);
+          if (owner_shots_) {
+            for (const auto& a : shot_owners_)
+              WarnF("gfx: shot owner %llu %016llX draws %u triangles %u new %u reused %u matched %u\n",
+                    (unsigned long long)scene_header_.serial, (unsigned long long)a.owner,
+                    a.draws, a.triangles, a.new_draws, a.reused_new, a.matched);
+          }
           if (shot_phase_ == ShotPhase::Warm && shot_scaler_ && !motion_reset_) {
             shot_anchor_ = scene_header_.serial;
             shot_phase_ = ShotPhase::Middle;
@@ -2129,12 +2135,13 @@ class MetalDevice final : public Device {
   }
 
   void SetTemporalInputs(bool reactive, bool motion, bool sampling, int world_register, bool scene_shots,
-                         bool reference) override {
+                         bool reference, bool owner_stats) override {
     std::lock_guard<std::recursive_mutex> l(mu_);
     if (!(reactive || motion || sampling || scene_shots)) return;
     if (upscaler_ != Upscaler::MetalFX) return WarnF("gfx: temporal inputs require the MetalFX temporal scaler\n");
     temporal_inputs_ = true;
     scene_shots_ = scene_shots;
+    owner_shots_ = scene_shots && owner_stats;
     if (scene_shots && reference) shot_phase_ = ShotPhase::Warm;
     if (sampling) {
       sampling_ = TemporalSampling(render_scale_);
@@ -6386,6 +6393,7 @@ void main() {
         frame_log_counts_.motion = objects_->Counters();
         frame_log_counts_.reference = reactive_tex_ && lighting_seen_ && lighting_seen_ == scene_depth_;
       }
+      if (owner_shots_ && scene_presented_) objects_->DescribeOwners(shot_owners_);
       objects_->EndFrame(keep_anchor);
     }
     lighting_seen_ = nil;
@@ -9990,6 +9998,8 @@ void main() {
   ShotPhase shot_phase_ = ShotPhase::Off;
   id<MTLFXTemporalScaler> shot_scaler_ = nil;
   uint64_t shot_anchor_ = 0;
+  bool owner_shots_ = false;
+  std::vector<TemporalMotion::OwnerStats> shot_owners_;
   bool scene_shots_ = false, scene_written_ = false, scene_presented_ = false;
   id<MTLTexture> scene_shot_ = nil;
   struct SceneHeader {
