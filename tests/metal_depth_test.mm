@@ -25,6 +25,8 @@
 #include "runtime/gfx/metal_prelude.h"
 #include "runtime/gfx/reversed_z.h"
 #include "runtime/gfx/shader_compile.h"
+#include "runtime/gfx/temporal_motion.h"
+#include "runtime/hlsl/capture_position.h"
 #include "runtime/hlsl/hlsl.h"
 
 namespace {
@@ -216,7 +218,7 @@ struct Gpu {
   id<MTLCommandQueue> queue = [dev newCommandQueue];
   std::vector<hlsl::Semantic> vs_inputs;
 
-  id<MTLFunction> Compile(const Tokens& tokens) {
+  id<MTLFunction> Compile(const Tokens& tokens, bool capture = false) {
     hlsl::Program p;
     std::string err;
     if (!hlsl::TranslateBytecode(tokens.data(), tokens.size(), &p, &err)) {
@@ -225,11 +227,15 @@ struct Gpu {
     }
     const bool vertex = p.stage == hlsl::Stage::Vertex;
     if (vertex) vs_inputs = p.inputs;
-    const std::string glsl = "#version 450\n" + gfx::MetalShaderPrelude(p.stage) + p.glsl;
+    if (capture) p.glsl = hlsl::VertexWithCapturedPosition(p);
+    const std::string glsl = "#version 450\n" + gfx::MetalShaderPrelude(p.stage) +
+                             (capture ? gfx::MetalCaptureDefines() : "") + p.glsl;
+    gfx::SpirvMslOptions options;
+    options.disable_rasterization = capture;
     std::vector<uint32_t> spirv;
     std::string msl, log;
     if (!gfx::GlslToSpirv(glsl, vertex ? gfx::ShaderStage::Vertex : gfx::ShaderStage::Fragment, &spirv, &log) ||
-        !gfx::SpirvToMsl(spirv, &msl, &log)) {
+        !gfx::SpirvToMsl(spirv, &msl, &log, options)) {
       std::printf("FAIL compile: %s\n%s\n", log.c_str(), glsl.c_str());
       return nil;
     }
@@ -249,10 +255,10 @@ struct Gpu {
     return [lib newFunctionWithName:@"main0"];
   }
 
-  id<MTLTexture> Texture(MTLPixelFormat pf) {
+  id<MTLTexture> Texture(MTLPixelFormat pf, int size = kSize) {
     MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf
-                                                                                  width:kSize
-                                                                                 height:kSize
+                                                                                  width:size
+                                                                                 height:size
                                                                               mipmapped:NO];
     td.storageMode = MTLStorageModePrivate;
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
@@ -1062,6 +1068,125 @@ int FromWSampleChecks(Fixture& f) {
   return failures;
 }
 
+// Unlike the replay fixtures, the positions here come from a translated
+// VS and its separately compiled capture variant. Blend two translations
+// before projection. Both advance by the same amount in NDC regardless of
+// the weight, so each covered pixel has a known velocity, even with varying w.
+int CapturedDepthChecks(Gpu& g) {
+  Asm a(false);
+  a.Dcl(0, 0, Dst(V, 0));
+  a.Dcl(1, 0, Dst(V, 1));
+  a.Dcl(0, 0, Dst(O, 0));
+  a.I(MUL, {Dst(R, 0), Src(C, 0), Src(V, 1, 0x00)});
+  a.I(MAD, {Dst(R, 0), Src(C, 1), Src(V, 1, 0x55), Src(R, 0)});
+  a.I(MAD, {Dst(O, 0), Src(R, 0), Src(V, 0, 0xff), Src(V, 0)});
+  auto vs = a.End();
+  auto original = g.Compile(vs), variant = g.Compile(vs, true);
+  if (!original || !variant) return 1;
+  auto scene = g.Pipeline(original, nil, MTLPixelFormatInvalid, MTLPixelFormatDepth32Float);
+  auto desc = [MTLRenderPipelineDescriptor new];
+  desc.vertexFunction = variant;
+  desc.rasterizationEnabled = NO;
+  auto capture = [g.dev newRenderPipelineStateWithDescriptor:desc error:nil];
+  gfx::TemporalMotion motion;
+  if (!scene || !capture || !motion.Init(g.dev)) return 1;
+  constexpr int size = 64, plane = size * size * 4;
+  auto depth = g.Texture(MTLPixelFormatDepth32Float, size), mv = g.Texture(MTLPixelFormatRG16Float, size);
+  auto pixels = [g.dev newBufferWithLength:plane * 2 options:MTLResourceStorageModeShared];
+  auto storage = [g.dev newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+  const Vertex vb[] = {{}, {}, {{-.65f, -.61f, .29f, .94f}, {.2f, .8f}},
+                       {{.78f, -.91f, .5f, 1.34f}, {.55f, .45f}}, {{.02f, .7f, .71f, 1.07f}, {.9f, .1f}}, {}};
+  const uint16_t indices[] = {2, 3, 1};
+  auto vertices = [g.dev newBufferWithBytes:vb length:sizeof vb options:MTLResourceStorageModeShared];
+  auto ib = [g.dev newBufferWithBytes:indices length:sizeof indices options:MTLResourceStorageModeShared];
+  gfx::RtGeometry geom;
+  geom.base_vertex = geom.primitives = 1;
+  geom.indices = indices;
+  gfx::RtMeshKey key;
+  if (!gfx::RtIndexRange(geom, &key.min_index, &key.vertex_count) || key.min_index != 2 || key.vertex_count != 3)
+    return 1;
+  int covered = 0, wrong = 0;
+  for (int mode : {0, 1, 2}) for (bool in_place : {true, false}) for (int t = -1; t <= 1; ++t) {
+    auto cmd = [g.queue commandBuffer];
+    auto rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.depthAttachment.texture = depth;
+    rp.depthAttachment.loadAction = MTLLoadActionClear;
+    rp.depthAttachment.storeAction = MTLStoreActionStore;
+    rp.depthAttachment.clearDepth = 1;
+    auto enc = [cmd renderCommandEncoderWithDescriptor:rp];
+    VsState state{};
+    gfx::TemporalMotion::Raster raster{{1.f / size, 1.f / size, t * .007f, t * -.009f},
+                                        {.52f, .14f, 0, float(mode)}, MTLCullModeNone};
+    std::memcpy(state.pixel, raster.pixel, sizeof state.pixel);
+    std::memcpy(state.depth, raster.depth, sizeof state.depth);
+    state.clip_mask[1] = mode;
+    for (int i = 0; i < 2; ++i) {
+      state.in[i][0] = i * 16;
+      state.in[i][1] = sizeof(Vertex);
+      state.in[i][2] = 3;
+    }
+    const float bones[][4] = {{.25f * t + .076f, .125f * t, .071f}, {.25f * t, .125f * t - .08f, -.071f}};
+    [enc setRenderPipelineState:scene];
+    [enc setDepthStencilState:g.DepthState(MTLCompareFunctionAlways, true)];
+    [enc setVertexBytes:bones length:sizeof bones atIndex:0];
+    [enc setVertexBytes:&state length:sizeof state atIndex:2];
+    const int skip = in_place ? 0 : geom.base_vertex;
+    [enc setVertexBuffer:vertices offset:skip * sizeof(Vertex) atIndex:3];
+    [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                   indexBuffer:ib indexBufferOffset:0 instanceCount:1 baseVertex:geom.base_vertex - skip baseInstance:0];
+    auto slot = motion.Add(key, geom, {{float(t), 0, 0}, 123, true}, raster);
+    if (!slot.buf) return 1;
+    const auto start = gfx::RtCaptureStart(key.min_index, geom.base_vertex, in_place);
+    const int32_t range[4] = {int32_t(start), 3};
+    [enc setRenderPipelineState:capture];
+    [enc setVertexBuffer:slot.buf offset:slot.capture_off atIndex:gfx::kMetalCaptureBuffer];
+    [enc setVertexBytes:range length:sizeof range atIndex:gfx::kMetalCaptureRangeBuffer];
+    [enc drawPrimitives:MTLPrimitiveTypePoint vertexStart:start vertexCount:3];
+    [enc endEncoding];
+    motion.Match(t == -1);
+    std::vector<gfx::TemporalMotion::Draw> commands;
+    auto batch = motion.Pack(false, storage, 0, commands);
+    motion.EndFrame();
+    if (t == -1) {
+      [cmd commit];
+      [cmd waitUntilCompleted];
+      if (cmd.status != MTLCommandBufferStatusCompleted) return 1;
+      continue;
+    }
+    if (batch.count != 1) return 1;
+    rp.depthAttachment.loadAction = MTLLoadActionLoad;
+    rp.colorAttachments[0].texture = mv;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    enc = [cmd renderCommandEncoderWithDescriptor:rp];
+    batch.Encode(enc);
+    [enc endEncoding];
+    auto blit = [cmd blitCommandEncoder];
+    for (int i = 0; i < 2; ++i)
+      [blit copyFromTexture:i ? mv : depth sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(size, size, 1) toBuffer:pixels destinationOffset:i * plane
+      destinationBytesPerRow:size * 4 destinationBytesPerImage:plane];
+    [blit endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if (cmd.status != MTLCommandBufferStatusCompleted) return 1;
+    auto z = static_cast<const float*>(pixels.contents);
+    auto v = reinterpret_cast<const __fp16*>(z + size * size);
+    int visible = 0;
+    for (int i = 0; i < size * size; ++i) {
+      const bool hit = z[i] < 1;
+      visible += hit;
+      if (!(std::abs(v[i * 2] - (hit ? -.125f : 0)) < .0002f &&
+            std::abs(v[i * 2 + 1] - (hit ? .0625f : 0)) < .0002f)) ++wrong;
+    }
+    if (visible < 500) return 1;
+    covered += visible;
+  }
+  std::printf("%s translated capture, %d covered samples, %d incorrect vectors or background pixels\n",
+              wrong ? "FAIL" : "ok", covered, wrong);
+  return wrong != 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1088,6 +1213,7 @@ int main() {
     failures += VertexSampleChecks(f);
     failures += FromWChecks(g, f.color, f.depth);
     failures += FromWSampleChecks(f);
+    failures += CapturedDepthChecks(g);
     return failures ? 1 : 0;
   }
 }

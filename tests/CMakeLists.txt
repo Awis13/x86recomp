@@ -189,6 +189,11 @@ target_compile_features(target_size_test PRIVATE cxx_std_20)
 target_link_libraries(target_size_test PRIVATE Threads::Threads)
 add_test(NAME target_size COMMAND target_size_test)
 
+add_executable(depth_proxy_test depth_proxy_test.cpp)
+target_include_directories(depth_proxy_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(depth_proxy_test PRIVATE cxx_std_20)
+add_test(NAME depth_proxy COMMAND depth_proxy_test)
+
 # pad_effects_test: a pad's trigger effects (hle/pad_effects.h): the ranges
 # they are brought into, the blocks and the effects state a DualSense takes,
 # and the decision what a pad is sent next; portable.
@@ -471,6 +476,15 @@ if(APPLE)
   target_link_libraries(rt_forward_cost_test PRIVATE recomp_gfx "-framework Metal" "-framework Foundation")
   add_test(NAME rt_forward_cost COMMAND rt_forward_cost_test)
   set_tests_properties(rt_forward_cost PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+# Production motion field on a synthetic scene. No hardware ray tracing.
+if(APPLE)
+  add_executable(temporal_motion_test temporal_motion_test.mm)
+  set_source_files_properties(temporal_motion_test.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-std=c++20")
+  target_link_libraries(temporal_motion_test PRIVATE recomp_gfx recomp_hlsl "-framework Metal" "-framework Foundation")
+  add_test(NAME temporal_motion COMMAND temporal_motion_test)
+  set_tests_properties(temporal_motion PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "MTL_DEBUG_LAYER=1")
 endif()
 
 # rt_denoise_test: MetalFX's denoiser of the lit scene (gfx/rt_denoise.h):

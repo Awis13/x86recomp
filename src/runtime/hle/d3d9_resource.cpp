@@ -790,6 +790,8 @@ uint32_t CreateShader(Ctx& c, bool pixel) {
   s->pixel = pixel;
   s->tokens = ReadFunction(Arg(c, 1));
   if (const auto fix = recomp::Game().shader_tokens) fix(s->tokens);
+  if (const auto group = recomp::Game().motion_group; group && Dev(c)->gfx->WantsLightingBoundary())
+    s->motion_group = group(s->tokens);
   // A pixel shader that reads the traced shadow mask (the game's hook says
   // which), while shadows are traced.
   gfx::RayShadow shadow;
@@ -812,7 +814,8 @@ uint32_t CreateShader(Ctx& c, bool pixel) {
   // And one that takes part in denoising the lit scene.
   gfx::RayDenoise denoise;
   const auto denoiser = recomp::Game().ray_denoise_consumer;
-  const bool denoised = pixel && denoiser && Dev(c)->gfx->RayTracingOn() && denoiser(s->tokens, &denoise);
+  const bool denoised = pixel && denoiser && (Dev(c)->gfx->RayTracingOn() || Dev(c)->gfx->WantsLightingBoundary()) &&
+                        denoiser(s->tokens, &denoise);
   // And one of the deferred lighting's, for the local lights the device
   // lights itself.
   gfx::RayLightVolume light_volume;

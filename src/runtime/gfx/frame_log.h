@@ -15,6 +15,13 @@
 //        a frame presented (the render thread, at Present): the device's
 //        frame serial, ms since the last one, its draws, render passes and
 //        recorded ops
+//   m <serial> <captured> <vertices> <matched> <unmatched> <ambiguous> <dropped>
+//     <pack_failed> <reference> <capture_ms> <match_ms> <owned>
+//        optional temporal object diagnostics. Ambiguous is a subset of
+//        unmatched. Dropped counts draws beyond the GPU or index budget.
+//        Reference indicates a current lighting snapshot. Timings are CPU
+//        recording, including vertex capture setup and match/index upload.
+//        Owned: captured draws a game named the object of (gfx::DrawOwner).
 //   g <serial> <gpu_busy_ms> <gpu_start_s> <gpu_end_s>
 //        the GPU finished frame <serial>: its busy time, with that of the
 //        parts a readback cut off before its Present (the work its "q"
@@ -36,6 +43,11 @@
 //        captured draws' not counted), captured draws among the instances,
 //        lights the many-lights pass binned on screen, draws that traced
 //        rays of their own
+//   d <serial> <present_s> <display_s> <result>
+//        a device Present on the host clock. Result: shown, dropped by
+//        the display, hidden, size (empty window) or unavailable (no
+//        drawable). Only shown has a nonzero display time. Separate
+//        PresentFront redraws have no source serial and only write s.
 //   s <display_s>  /  sg <display_s>     a rendered / generated frame shown
 //                                        (the host's clock; 0: dropped)
 //        one "s" a presented frame, also where it was not shown (0: the
