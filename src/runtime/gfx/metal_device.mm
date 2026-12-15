@@ -71,6 +71,7 @@
 #include <vector>
 
 #include "runtime/gfx/camera_vote.h"
+#include "runtime/gfx/depth_proxy.h"
 #include "runtime/gfx/device.h"
 #include "runtime/gfx/flight_recorder.h"
 #include "runtime/gfx/frame_log.h"
@@ -2159,6 +2160,11 @@ class MetalDevice final : public Device {
     motion_enabled_ = motion;
     objects_ = std::move(objects);
     NoteDrawOwners(true);
+  }
+
+  void SkipClearedDepthCopy() override {
+    std::lock_guard<std::recursive_mutex> l(mu_);
+    skip_cleared_depth_copy_ = true;
   }
 
   bool WantsLightingBoundary() const override {
@@ -5497,7 +5503,8 @@ class MetalDevice final : public Device {
 
   // Encodes a copy of depth buffer `src` into `dst` (any size; stencil
   // cleared).
-  void CopyDepth(__unsafe_unretained id<MTLTexture> src, __unsafe_unretained id<MTLTexture> dst) {
+  void CopyDepth(__unsafe_unretained id<MTLTexture> src, __unsafe_unretained id<MTLTexture> dst,
+                 const char* label) {
     __unsafe_unretained id<MTLRenderPipelineState> pipe = DepthCopyPipe(dst.pixelFormat);
     __unsafe_unretained id<MTLDepthStencilState> ds = depth_copy_ds_;
     __unsafe_unretained id<MTLSamplerState> smp = quad_sampler_[0];
@@ -5513,7 +5520,7 @@ class MetalDevice final : public Device {
         rp.stencilAttachment.clearStencil = 0;
         rp.stencilAttachment.storeAction = MTLStoreActionStore;
       }
-      id<MTLRenderCommandEncoder> e = TimedRender(cmd_, rp, "depth copy");
+      id<MTLRenderCommandEncoder> e = TimedRender(cmd_, rp, label);
       [e setRenderPipelineState:pipe];
       [e setDepthStencilState:ds];
       [e setFragmentTexture:src atIndex:0];
@@ -5524,9 +5531,10 @@ class MetalDevice final : public Device {
   }
 
   // A full-size copy (w x h) of depth buffer `src` at the internal
-  // resolution, kept per size, copied once a frame (when first wanted:
-  // after the scene). From BeginPassEncoder: no encoder is open.
-  id<MTLTexture> DepthProxy(id<MTLTexture> src, NSUInteger w, NSUInteger h) {
+  // resolution, kept per size, initialized on first use each frame.
+  // From BeginPassEncoder: no encoder is open.
+  id<MTLTexture> DepthProxy(id<MTLTexture> src, NSUInteger w, NSUInteger h, uint32_t& clear,
+                            uint8_t& clear_stencil) {
     std::vector<DepthCopy>& sizes = depth_proxies_[(__bridge void*)src];
     auto px = std::find_if(sizes.begin(), sizes.end(),
                            [&](const DepthCopy& c) { return c.tex.width == w && c.tex.height == h; });
@@ -5539,10 +5547,8 @@ class MetalDevice final : public Device {
       td.usage = MTLTextureUsageRenderTarget;
       px = sizes.insert(sizes.end(), DepthCopy{[dev_ newTextureWithDescriptor:td], 0});
     }
-    if (px->frame != serial_) {
-      px->frame = serial_;
-      CopyDepth(src, px->tex);
-    }
+    if (NeedsDepthCopy(px->frame, serial_, skip_cleared_depth_copy_, pass_.stencil, clear, clear_stencil))
+      CopyDepth(src, px->tex, "depth copy proxy");
     return px->tex;
   }
 
@@ -5721,7 +5727,7 @@ class MetalDevice final : public Device {
     if (RtShadowSettlesClear(clear_flags_, depth == pass_.depth)) Settle();
     EndEncoders();
     EnsureFrame();
-    CopyDepth(depth, reference_);
+    CopyDepth(depth, reference_, "depth copy lighting");
     lighting_seen_ = depth;
   }
 
@@ -8152,20 +8158,20 @@ void main() {
     }
     pd.targets = pass_.targets;
     pd.depth = pass_.depth;
+    pd.clear = clear_flags_;
+    pd.clear_stencil = clear_stencil_;
     if (pass_.proxy) {
       id<MTLTexture> c0 = pass_.color[0];
       pd.depth = DepthProxy(pass_.depth, std::max<NSUInteger>(1, c0.width >> pass_.level[0]),
-                            std::max<NSUInteger>(1, c0.height >> pass_.level[0]));
+                            std::max<NSUInteger>(1, c0.height >> pass_.level[0]), pd.clear, pd.clear_stencil);
     }
     if (bare) pd.depth = nil;
     pd.why = why;
     pd.tag[0] = TexTag(now_color[0]);
     pd.tag[1] = TexTag(now_depth);
     pd.stencil = pass_.stencil;
-    pd.clear = clear_flags_;
     pd.clear_color = clear_color_;
     pd.clear_depth = clear_depth_;
-    pd.clear_stencil = clear_stencil_;
     pd.ml_into = ml_into;
     pd.ml = ml_.get();
     clear_flags_ = 0;
@@ -9959,9 +9965,10 @@ void main() {
   id<MTLLibrary> internal_lib_ = nil;
   id<MTLDepthStencilState> depth_copy_ds_ = nil;
   std::unordered_map<NSUInteger, id<MTLRenderPipelineState>> depth_copy_pipes_;
+  bool skip_cleared_depth_copy_ = false;
   struct DepthCopy {
     id<MTLTexture> tex = nil;
-    uint64_t frame = 0;  // serial_ of the last copy
+    uint64_t frame = 0;  // serial_ of the last initialization
   };
   std::unordered_map<void*, std::vector<DepthCopy>> depth_proxies_;  // by the scaled depth buffer
   id<MTLTexture> low_color_ = nil;  // the composite at the internal resolution

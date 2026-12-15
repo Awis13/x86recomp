@@ -871,6 +871,8 @@ class Device {
   virtual void SetTemporalInputs(bool /*reactive*/, bool /*motion*/, bool /*sampling*/, int /*world_register*/,
                                  bool /*scene_shots*/ = false, bool /*reference*/ = false, bool /*owner_stats*/ = false) {}
   virtual bool WantsLightingBoundary() const { return false; }
+  // Let an initial full depth clear initialize a scaled depth buffer's proxy.
+  virtual void SkipClearedDepthCopy() {}
 };
 
 // The object whose draws the calling thread makes next, from a game's hook

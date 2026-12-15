@@ -339,6 +339,7 @@ std::unique_ptr<gfx::Device> CreateGfxDevice(SDL_Window* w) {
     const char* e = Env(name);
     return e && *e == '1';
   };
+  if (enabled("SKIP_CLEARED_DEPTH_COPY")) d->SkipClearedDepthCopy();
   d->SetTemporalInputs(enabled("MFX_REACTIVE"), enabled("OBJECT_MOTION"), enabled("MFX_SAMPLING"),
                        Game().world_register, enabled("SHOT_MOTION") && enabled("SHOT_SCENE"),
                        enabled("SHOT_REFERENCE"), enabled("SHOT_OWNERS"));

@@ -189,6 +189,11 @@ target_compile_features(target_size_test PRIVATE cxx_std_20)
 target_link_libraries(target_size_test PRIVATE Threads::Threads)
 add_test(NAME target_size COMMAND target_size_test)
 
+add_executable(depth_proxy_test depth_proxy_test.cpp)
+target_include_directories(depth_proxy_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(depth_proxy_test PRIVATE cxx_std_20)
+add_test(NAME depth_proxy COMMAND depth_proxy_test)
+
 # pad_effects_test: a pad's trigger effects (hle/pad_effects.h): the ranges
 # they are brought into, the blocks and the effects state a DualSense takes,
 # and the decision what a pad is sent next; portable.
