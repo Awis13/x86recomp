@@ -1542,6 +1542,11 @@ class MetalDevice final : public Device {
           std::fwrite(&scene_header_, 1, sizeof scene_header_, output);
           std::fwrite(scene.contents, 1, scene.length, output);
           std::fclose(output);
+          if (shot_phase_ == ShotPhase::Warm && shot_scaler_ && !motion_reset_) {
+            shot_anchor_ = scene_header_.serial;
+            shot_phase_ = ShotPhase::Middle;
+            WarnF("gfx: reference A %llu\n", (unsigned long long)shot_anchor_);
+          }
         }
       }
     }
@@ -2123,12 +2128,14 @@ class MetalDevice final : public Device {
     if (rt_world_ < 0) WarnF("gfx: ray tracing: the game's world matrix register is not known: no draw is taken\n");
   }
 
-  void SetTemporalInputs(bool reactive, bool motion, bool sampling, int world_register, bool scene_shots) override {
+  void SetTemporalInputs(bool reactive, bool motion, bool sampling, int world_register, bool scene_shots,
+                         bool reference) override {
     std::lock_guard<std::recursive_mutex> l(mu_);
     if (!(reactive || motion || sampling || scene_shots)) return;
     if (upscaler_ != Upscaler::MetalFX) return WarnF("gfx: temporal inputs require the MetalFX temporal scaler\n");
     temporal_inputs_ = true;
     scene_shots_ = scene_shots;
+    if (scene_shots && reference) shot_phase_ = ShotPhase::Warm;
     if (sampling) {
       sampling_ = TemporalSampling(render_scale_);
       std::fprintf(stderr, "gfx: MetalFX sampling: %d phases, material LOD bias %.3f\n",
@@ -5773,6 +5780,12 @@ class MetalDevice final : public Device {
       sc.depthReversed = NO;
       for (id o : {(id)scaler_, (id)motion_tex_, (id)fx_depth_, (id)fx_out_})
         if (o) Keep(o);
+      if (shot_scaler_) Keep(shot_scaler_);
+      shot_scaler_ = nil;
+      if (shot_phase_ == ShotPhase::Warm) {
+        shot_scaler_ = [sd newTemporalScalerWithDevice:dev_];
+        if (!shot_scaler_) WarnF("gfx: reference scaler unavailable\n");
+      }
       scaler_ = sc;
       fx_out_ = nil;
       auto tex = [&](MTLPixelFormat pf, NSUInteger w, NSUInteger h, MTLTextureUsage usage) {
@@ -6172,7 +6185,11 @@ void main() {
         mask_reported_ = true;
       }
       __unsafe_unretained id<MTLDepthStencilState> ds = depth_copy_ds_;
-      __unsafe_unretained id<MTLFXTemporalScaler> sc = scaler_;
+      // Feed two independent histories up to A. B uses only the
+      // second one, C resumes the first with A's camera and geometry.
+      const bool midpoint = shot_phase_ == ShotPhase::Middle && shot_scaler_;
+      __unsafe_unretained id<MTLFXTemporalScaler> primary = midpoint ? shot_scaler_ : scaler_;
+      __unsafe_unretained id<MTLFXTemporalScaler> mirror = shot_phase_ == ShotPhase::Warm ? shot_scaler_ : nil;
       const float jx = jitter_[0] * jitter_sign_[0], jy = jitter_[1] * jitter_sign_[1];
       const float mvs = mv_sign_;
       const float con = RcasActive(sharpness_) ? RcasConstant(sharpness_) : 0.0f;
@@ -6200,20 +6217,24 @@ void main() {
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         batch.Encode(e, rp.visibilityResultBuffer != nil);
         [e endEncoding];
-        sc.colorTexture = low;
-        sc.depthTexture = fxd;
-        sc.motionTexture = motion;
-        if (@available(macOS 14.4, iOS 17.4, tvOS 27.1, *)) {
-          if (mask) sc.reactiveMaskTexture = mask;
-        }
-        sc.outputTexture = out;
-        sc.jitterOffsetX = jx;
-        sc.jitterOffsetY = jy;
-        sc.motionVectorScaleX = mvs * float(lw);
-        sc.motionVectorScaleY = mvs * float(lh);
-        sc.depthReversed = reversed;
-        sc.reset = reset;
-        [sc encodeToCommandBuffer:cmd_];
+        auto upscale = [&](id<MTLFXTemporalScaler> sc) {
+          sc.colorTexture = low;
+          sc.depthTexture = fxd;
+          sc.motionTexture = motion;
+          if (@available(macOS 14.4, iOS 17.4, tvOS 27.1, *)) {
+            if (mask) sc.reactiveMaskTexture = mask;
+          }
+          sc.outputTexture = out;
+          sc.jitterOffsetX = jx;
+          sc.jitterOffsetY = jy;
+          sc.motionVectorScaleX = mvs * float(lw);
+          sc.motionVectorScaleY = mvs * float(lh);
+          sc.depthReversed = reversed;
+          sc.reset = reset;
+          [sc encodeToCommandBuffer:cmd_];
+        };
+        if (mirror) upscale(mirror);
+        upscale(primary);
         TimedMarkerAfter(cmd_, "metalfx upscale", out, gp_scratch_);
         if (out == back) return;
         if (con > 0.0f) return EncodeSharpen(out, back, con);
@@ -6348,6 +6369,15 @@ void main() {
     if (upscaler_ == Upscaler::Off) return;
     if (frame_scene_ && !composited_ && pass_.low) Composite();  // never covered: as it is
     scene_presented_ = scene_written_ && motion_written_;
+    const bool reference_step = shot_phase_ == ShotPhase::Middle || shot_phase_ == ShotPhase::Last;
+    const bool keep_anchor = shot_phase_ == ShotPhase::Middle && shot_scaler_ && scene_presented_ &&
+                             temporal_resolved_ && !motion_reset_;
+    if (reference_step) {
+      if (scene_presented_ && !motion_reset_ && shot_scaler_)
+        WarnF("gfx: reference %c %llu from %llu\n", keep_anchor ? 'B' : 'C',
+              (unsigned long long)scene_header_.serial, (unsigned long long)shot_anchor_);
+      shot_phase_ = keep_anchor ? ShotPhase::Last : ShotPhase::Off;
+    }
     scene_written_ = false;
     motion_presented_ = motion_written_;
     motion_written_ = false;
@@ -6356,10 +6386,10 @@ void main() {
         frame_log_counts_.motion = objects_->Counters();
         frame_log_counts_.reference = reactive_tex_ && lighting_seen_ && lighting_seen_ == scene_depth_;
       }
-      objects_->EndFrame();
+      objects_->EndFrame(keep_anchor);
     }
     lighting_seen_ = nil;
-    if (have_vp_) std::memcpy(vp_prev_, vp_cur_, sizeof vp_cur_);
+    if (have_vp_ && !keep_anchor) std::memcpy(vp_prev_, vp_cur_, sizeof vp_cur_);
     // Fog also uses the last camera, including on spatial-only paths.
     have_prev_ = have_vp_ && composited_;
     if (!temporal_resolved_) fx_reset_ = true;
@@ -6386,6 +6416,7 @@ void main() {
     // 8 phases for TAA (a short cycle shimmers less when the history is
     // clipped) and the denoiser (Apple's 8 x scale^2 at 1:1), 16 for
     // MetalFX by default, optionally adjusted for the render scale.
+    if (keep_anchor) return;  // C takes the next jitter phase after A.
     jitter_phase_ = (jitter_phase_ + 1) % (FullSizeScene() ? 8 : sampling_.phases);
     jitter_[0] = Halton(jitter_phase_ + 1, 2) - 0.5f;
     jitter_[1] = Halton(jitter_phase_ + 1, 3) - 0.5f;
@@ -9955,6 +9986,10 @@ void main() {
   int motion_world_ = -1;
   uint32_t motion_sample_ = 0;
   // Diagnostic scene shots only. Never publish a stale copy on fallback.
+  enum class ShotPhase { Off, Warm, Middle, Last };
+  ShotPhase shot_phase_ = ShotPhase::Off;
+  id<MTLFXTemporalScaler> shot_scaler_ = nil;
+  uint64_t shot_anchor_ = 0;
   bool scene_shots_ = false, scene_written_ = false, scene_presented_ = false;
   id<MTLTexture> scene_shot_ = nil;
   struct SceneHeader {

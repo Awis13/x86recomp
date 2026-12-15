@@ -869,7 +869,7 @@ class Device {
   virtual void SetRtPlainPlaces(const float* places, size_t count) { (void)places, (void)count; }
   // Optional temporal inputs. The lighting boundary is also useful without rays.
   virtual void SetTemporalInputs(bool /*reactive*/, bool /*motion*/, bool /*sampling*/, int /*world_register*/,
-                                 bool /*scene_shots*/ = false) {}
+                                 bool /*scene_shots*/ = false, bool /*reference*/ = false) {}
   virtual bool WantsLightingBoundary() const { return false; }
 };
 

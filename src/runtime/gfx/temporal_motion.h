@@ -131,7 +131,8 @@ class TemporalMotion {
   // Transfer CPU draw records to the caller's frame slot. Only indices
   // belong in the write-combined upload arena.
   Batch Pack(bool masked, id<MTLBuffer> buffer, size_t offset, std::vector<Draw>& commands, bool mask_only = false);
-  void EndFrame();
+  // A diagnostic midpoint reads the last frame but must never replace it.
+  void EndFrame(bool discard_current = false);
 
  private:
   static constexpr uint32_t kVertices = 262144, kTriangles = 393216, kDraws = 2048;
