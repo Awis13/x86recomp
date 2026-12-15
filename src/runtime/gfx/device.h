@@ -446,6 +446,10 @@ struct ShaderDraw {
   // the instance's data.
   bool instanced = false;
   uint8_t motion_group = 0;  // optional tag from the port
+  // The object the draw belongs to (DrawOwner when it was made; 0: none),
+  // and whether its motion is captured whatever its shaders.
+  uint64_t motion_owner = 0;
+  bool motion_tracked = false;
   // Constant registers: float c (vs 256, ps 224), int i (16 x 4), bool b
   // (16).
   const float (*vs_float)[4] = nullptr;
@@ -867,6 +871,24 @@ class Device {
   virtual void SetTemporalInputs(bool /*reactive*/, bool /*motion*/, bool /*sampling*/, int /*world_register*/) {}
   virtual bool WantsLightingBoundary() const { return false; }
 };
+
+// The object whose draws the calling thread makes next, from a game's hook
+// as it submits that object's commands (0: none, the default). Owners are
+// opaque; object motion pairs a draw only with the same owner's draws of
+// the previous frame, so identical parts of different objects never pair.
+// `tracked`: capture its motion even where its shaders carry no motion
+// group (something that moves of itself). An owner reused for another
+// object costs that object's first frame of history, nothing else.
+struct DrawOwner {
+  uint64_t id = 0;
+  bool tracked = false;
+};
+void SetDrawOwner(DrawOwner owner);
+DrawOwner CurrentDrawOwner();
+// Whether a device uses owners (temporal object motion or its mask on):
+// a game can skip finding them otherwise. Backends say so.
+bool WantsDrawOwners();
+void NoteDrawOwners(bool on);
 
 // Whether the device made last traces shadows (RayShadow): ray tracing on,
 // on a GPU that traces rays in hardware, in a mode that traces shadows

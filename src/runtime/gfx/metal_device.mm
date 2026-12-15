@@ -698,6 +698,7 @@ class MetalDevice final : public Device {
   ~MetalDevice() override {
     if (!dev_) return;
     NoteRtLightDevice(this, false);
+    if (objects_) NoteDrawOwners(false);
     if (shadow_masker_) NoteRayTracedShadows(false);
     if (reflector_) NoteRayTracedReflections(false);
     if (rt_forward_) {
@@ -1703,9 +1704,9 @@ class MetalDevice final : public Device {
                  double(record_ns) * 1e-6, note_ns * 1e-6, double(c.snapshot_ns) * 1e-6, double(c.rt_end_ns) * 1e-6);
     if (objects_) {
       const auto& m = c.motion;
-      FrameLogLine("m %llu %u %u %u %u %u %u %u %u %.4f %.4f", (unsigned long long)serial_,
+      FrameLogLine("m %llu %u %u %u %u %u %u %u %u %.4f %.4f %u", (unsigned long long)serial_,
                    m.draws, m.vertices, m.matched, m.draws - m.matched, m.ambiguous, m.dropped,
-                   c.pack_failed, c.reference, c.capture_ns * 1e-6, c.match_ns * 1e-6);
+                   c.pack_failed, c.reference, c.capture_ns * 1e-6, c.match_ns * 1e-6, m.owned);
     }
     FrameLogRay r;
     r.fwd_draws = c.fwd_draws;
@@ -2071,6 +2072,7 @@ class MetalDevice final : public Device {
     motion_world_ = world_register;
     motion_enabled_ = motion;
     objects_ = std::move(objects);
+    NoteDrawOwners(true);
   }
 
   bool WantsLightingBoundary() const override {
@@ -5546,7 +5548,7 @@ class MetalDevice final : public Device {
   // are still bound. Include tagged and skinned depth writers in the main
   // view. Buffer identities and versions identify the mesh across frames.
   void CaptureMotion(const ShaderDraw& d, const Shader& vs, const VsState& st, bool in_place) {
-    if ((!motion_enabled_ && !reactive_) || (!vs.blend && !d.motion_group) || !jitter_draw_ || !rs_[7] || !rs_[14] || !scene_depth_ ||
+    if ((!motion_enabled_ && !reactive_) || (!vs.blend && !d.motion_group && !d.motion_tracked) || !jitter_draw_ || !rs_[7] || !rs_[14] || !scene_depth_ ||
         scene_depth_ != pass_.depth || composited_ || !d.vs_float || d.instanced || d.prim < 4 || d.prim > 6 ||
         rs_[8] != 3 || st.clip_mask[0] || AsFloat(rs_[175]) != 0 || AsFloat(rs_[195]) != 0 || rs_[47] ||
         viewport_.x || viewport_.y || int(viewport_.width) != pass_.w || int(viewport_.height) != pass_.h ||
@@ -5592,7 +5594,7 @@ class MetalDevice final : public Device {
     Shader& mvs = shaders_.at(d.vs);
     ShaderId capture = CaptureShaderFor(mvs);
     if (!capture) return;
-    TemporalMotion::Pose pose{{}, vs.hash, vs.blend, d.motion_group};
+    TemporalMotion::Pose pose{{}, vs.hash, vs.blend, d.motion_group, d.motion_owner};
     const int bone = vs.rel_const_base;
     for (int j = 0; j < 3; j++) {
       pose.origin[j] = d.vs_float[motion_world_ + 3][j];

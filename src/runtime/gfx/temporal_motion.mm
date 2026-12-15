@@ -82,7 +82,7 @@ RtCaptureSlot TemporalMotion::Add(const RtMeshKey& key, const RtGeometry& geomet
                                   const Raster& raster) {
   auto& frame = frames_[current_];
   if (matched_ || !key.vertex_count || !geometry.primitives) return {};
-  const Key id{key, pose.shader, pose.group, pose.skinned};
+  const Key id{key, pose.shader, pose.group, pose.skinned, pose.owner};
   if (stats_.draws >= kDraws || key.vertex_count > kVertices - stats_.vertices ||
       geometry.primitives > kTriangles - indices_.size() / 3) {
     // A partial group in either frame can give a false one-to-one
@@ -103,6 +103,7 @@ RtCaptureSlot TemporalMotion::Add(const RtMeshKey& key, const RtGeometry& geomet
   Draw d{raster, first, 3 * geometry.primitives, stats_.vertices, UINT32_MAX, pose.group};
   frame.instances.push_back({pose, d});
   ++stats_.draws;
+  stats_.owned += pose.owner != 0;
   stats_.vertices += key.vertex_count;
   return {frame.positions, size_t(d.current) * 16, 0};
 }
@@ -164,8 +165,22 @@ void TemporalMotion::Assign(const Group& current, const Group& old) {
   }
   const Cost& result = dp[end];
   if (!std::isfinite(result.best)) return;
-  if (result.second - result.best <= std::max(.0025f, result.best * .01f)) {
-    stats_.ambiguous += n;
+  const float margin = std::max(.0025f, result.best * .01f);
+  if (result.second - result.best <= margin) {
+    // One owner draws its parts in the same order each frame. Where place
+    // cannot tell them apart (parts placed outside the world register all
+    // share its origin; a mesh drawn twice in one spot), keep that order
+    // if it is among the cheapest. Different owners' order is not stable.
+    float order = 0;
+    for (unsigned i = 0; i < n && order <= result.best + margin; ++i) {
+      const float d = distance(i, i);
+      order = d <= kReach2 ? order + d : INFINITY;
+    }
+    if (!now[current.indices[0]].pose.owner || order > result.best + margin) {
+      stats_.ambiguous += n;
+      return;
+    }
+    for (unsigned i = 0; i < n; ++i) now[current.indices[i]].draw.previous = prev[old.indices[i]].draw.current;
     return;
   }
   for (unsigned i = 0; i < n; ++i) {
