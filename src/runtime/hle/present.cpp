@@ -340,7 +340,8 @@ std::unique_ptr<gfx::Device> CreateGfxDevice(SDL_Window* w) {
     return e && *e == '1';
   };
   d->SetTemporalInputs(enabled("MFX_REACTIVE"), enabled("OBJECT_MOTION"), enabled("MFX_SAMPLING"),
-                       Game().world_register, enabled("SHOT_MOTION") && enabled("SHOT_SCENE"));
+                       Game().world_register, enabled("SHOT_MOTION") && enabled("SHOT_SCENE"),
+                       enabled("SHOT_REFERENCE"));
   // <ID>_NO_BC=1: DXT decoded on upload, as on a GPU without BC sampling.
   if (const char* e = Env("NO_BC"); e && *e == '1') d->DecodeDxtOnUpload();
   return d;

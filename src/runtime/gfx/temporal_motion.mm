@@ -221,8 +221,8 @@ TemporalMotion::Batch TemporalMotion::Pack(bool masked, id<MTLBuffer> buffer, si
           pipes_[2], equal_, commands.data(), offset, commands.size(), mask_only};
 }
 
-void TemporalMotion::EndFrame() {
-  current_ ^= 1;
+void TemporalMotion::EndFrame(bool discard_current) {
+  if (!discard_current) current_ ^= 1;
   frames_[current_].instances.clear();
   frames_[current_].groups.clear();
   if (!matched_) {  // skipped composite or missing camera

@@ -5,6 +5,7 @@
 #include "runtime/gfx/metal_prelude.h"
 #include "runtime/gfx/shader_compile.h"
 #include "runtime/hlsl/capture_position.h"
+#include <algorithm>
 #include <cstring>
 #include <cmath>
 #include <cstdio>
@@ -72,6 +73,17 @@ void History(TemporalMotion& m, id<MTLDevice> dev) {
   m.EndFrame();  // no composite
   Add(m, 20);
   Check(!m.Match(false), "no reuse after skipped composite");
+  m.EndFrame();
+  // Only A has version 1. Capturing B must not invalidate A or expose
+  // B's positions to C, even if an instance changes topology at B.
+  Add(m, 1, 1);
+  m.Match(true);
+  m.EndFrame();
+  Add(m, 2, 2);
+  Check(!m.Match(false), "independent reference topology");
+  m.EndFrame(true);
+  Add(m, 3, 1);
+  Check(m.Match(false) == 1, "endpoint pairs directly to anchor across reference");
   m.EndFrame();
   Check(!Add(m, NAN).buf, "invalid origin");
   RtMeshKey huge;
@@ -330,14 +342,62 @@ void main() {
     Check(cmd.status == MTLCommandBufferStatusCompleted, "translated replay GPU completion");
     const auto* z = static_cast<const float*>(read.contents);
     const auto* flow = reinterpret_cast<const _Float16*>(z + size * size);
+    // Independent CPU projection of the two deformed meshes. Locate each
+    // pixel in the current triangle, then use its perspective-correct
+    // weights to project the same surface point in the preceding frame.
+    struct Vertex {
+      double x, y, w, old_x, old_y, old_w;
+    } projected[count];
+    for (int j = 0; j < count; ++j) {
+      auto* v = vertices[3 + j];
+      double t = v[2], x = v[0] + .02 + .04 * t, y = v[1] + .04 - .03 * t;
+      double old_x = v[0] - .44 + .18 * t;
+      double w = .007126 * x + .009252 * y - .00912 * t + .99514 * (v[3] + .0023 - .0334 * t);
+      projected[j] = {(1 + x / w + state.pixel[0] + state.pixel[2]) * size / 2,
+                      (1 - y / w + state.pixel[1] + state.pixel[3]) * size / 2,
+                      w, old_x, y, w + .007126 * (old_x - x)};
+    }
+    std::vector<double> errors;
     int covered = 0, failed = 0;
     for (int i = 0; i < size * size; ++i) {
-      const float dx = float(flow[2 * i]);
+      const float dx = float(flow[2 * i]), dy = float(flow[2 * i + 1]);
       if (z[i] > 0) ++covered;
-      if (z[i] > 0 ? !(dx < -.015f && dx > -.04f) : dx != 0) ++failed;
+      if (z[i] > 0 ? !(dx < -.015f && dx > -.04f) : dx != 0 || dy != 0) ++failed;
     }
-    std::printf("depth mode %d: %d covered, %d incorrect\n", mode, covered, failed);
+    for (size_t i = 0; i < std::size(indices); i += 3) {
+      const auto& a = projected[indices[i]];
+      const auto& b = projected[indices[i + 1]];
+      const auto& c = projected[indices[i + 2]];
+      auto edge = [](Vertex p, Vertex q, double x, double y) {
+        return (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x);
+      };
+      double area = edge(a, b, c.x, c.y);
+      for (int y = int(std::min({a.y, b.y, c.y})); y <= std::max({a.y, b.y, c.y}); ++y)
+        for (int x = int(std::min({a.x, b.x, c.x})); x <= std::max({a.x, b.x, c.x}); ++x) {
+          if (x < 0 || x >= size || y < 0 || y >= size || z[y * size + x] <= 0) continue;
+          double u = edge(b, c, x + .5, y + .5) / area, v = edge(c, a, x + .5, y + .5) / area;
+          double t = 1 - u - v;
+          if (std::min({u, v, t}) < 0) continue;
+          u /= a.w;
+          v /= b.w;
+          t /= c.w;
+          double w = u * a.old_w + v * b.old_w + t * c.old_w;
+          double ox = (u * a.old_x + v * b.old_x + t * c.old_x) / w;
+          double oy = (u * a.old_y + v * b.old_y + t * c.old_y) / w;
+          double dx = (1 + ox + state.pixel[0] + state.pixel[2]) * size / 2 - (x + .5);
+          double dy = (1 - oy + state.pixel[1] + state.pixel[3]) * size / 2 - (y + .5);
+          auto* mv = flow + 2 * (y * size + x);
+          double error = std::hypot(dx - size * float(mv[0]), dy - size * float(mv[1]));
+          if (!std::isfinite(error)) ++failed;
+          else errors.push_back(error);
+        }
+    }
+    std::sort(errors.begin(), errors.end());
+    double p95 = errors.empty() ? INFINITY : errors[errors.size() * 95 / 100];
+    std::printf("depth mode %d: %d covered, %d incorrect, %zu CPU comparisons, p95 EPE %.5f px\n",
+                mode, covered, failed, errors.size(), p95);
     Check(covered > 13000 && !failed, "all visible animated samples move, background stays still");
+    Check(errors.size() >= covered * .99 && p95 < .5, "deformed mesh endpoint accuracy");
     motion.EndFrame();
   }
 }
