@@ -127,6 +127,12 @@ class TemporalMotion {
   // still collect positions for the next one.
   // With a mask, mark unmatched visible surfaces without touching their camera vectors.
   size_t Match(bool reset, bool mark_missing = false);
+  // Diagnostic summary, only requested for explicit scene readbacks.
+  struct OwnerStats {
+    uint64_t owner = 0;
+    uint32_t draws = 0, triangles = 0, new_draws = 0, reused_new = 0, matched = 0;
+  };
+  void DescribeOwners(std::vector<OwnerStats>& out) const;
   size_t IndexBytes() const { return indices_.size() * sizeof(uint32_t); }
   // Transfer CPU draw records to the caller's frame slot. Only indices
   // belong in the write-combined upload arena.

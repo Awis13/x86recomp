@@ -158,6 +158,25 @@ void Owners(TemporalMotion& m, id<MTLDevice> dev) {
     Check(m.Match(frame == 0) == (frame ? 12u : 0u) && m.Counters().ambiguous == 0, "owned crowd");
     m.EndFrame();
   }
+  // Same owner, same origin. On a replacement only the surviving
+  // mesh may inherit history. The replacement is marked for one frame.
+  std::vector<TemporalMotion::OwnerStats> owners;
+  for (int i = 0; i < 3; ++i) {
+    Add(m, 1, 1, false, 0, 9);
+    Add(m, 1, i ? 3 : 2, false, 0, 9);
+    Check(m.Match(false, true) == 2, "replacement still draws the mask");
+    m.DescribeOwners(owners);
+    unsigned fresh = i == 0 ? 2 : i == 1 ? 1 : 0;
+    Check(owners.size() == 1 && owners[0].owner == 9 && owners[0].triangles == 2 &&
+              owners[0].draws == 2 && owners[0].new_draws == fresh && owners[0].reused_new == 0 &&
+              owners[0].matched == 2 - fresh, "owner summary tracks mesh replacement and recovery");
+    if (i == 1) {
+      batch = m.Pack(true, buf, 0, commands);
+      Check(batch.count == 2 && batch.draws[0].previous == 0 && batch.draws[1].previous == UINT32_MAX,
+            "replacement never reads old mesh positions");
+    }
+    m.EndFrame();
+  }
   // Two wheels of one owner still pair by place, whatever the order.
   Add(m, 0, 1, false, 0, 7);
   Add(m, 2.7f, 1, false, 0, 7);

@@ -221,6 +221,29 @@ TemporalMotion::Batch TemporalMotion::Pack(bool masked, id<MTLBuffer> buffer, si
           pipes_[2], equal_, commands.data(), offset, commands.size(), mask_only};
 }
 
+void TemporalMotion::DescribeOwners(std::vector<OwnerStats>& out) const {
+  out.clear();
+  if (!matched_) return;
+  const Frame& now = frames_[current_];
+  const Frame& old = frames_[current_ ^ 1];
+  std::unordered_map<uint64_t, size_t> by_owner;
+  for (const auto& [key, group] : now.groups) {
+    if (!key.owner || group.incomplete || group.count > kGroup) continue;
+    auto [it, added] = by_owner.emplace(key.owner, out.size());
+    if (added) out.push_back({key.owner});
+    auto& stats = out[it->second];
+    const bool fresh = !old.groups.contains(key);
+    for (unsigned i = 0; i < group.count; ++i) {
+      const auto& d = now.instances[group.indices[i]].draw;
+      ++stats.draws;
+      stats.triangles += d.count / 3;
+      stats.new_draws += fresh;
+      stats.matched += d.previous != UINT32_MAX;
+      stats.reused_new += fresh && d.previous != UINT32_MAX;
+    }
+  }
+}
+
 void TemporalMotion::EndFrame(bool discard_current) {
   if (!discard_current) current_ ^= 1;
   frames_[current_].instances.clear();
