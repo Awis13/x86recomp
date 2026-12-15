@@ -43,6 +43,11 @@
 //        captured draws' not counted), captured draws among the instances,
 //        lights the many-lights pass binned on screen, draws that traced
 //        rays of their own
+//   d <serial> <present_s> <display_s> <result>
+//        a device Present on the host clock. Result: shown, dropped by
+//        the display, hidden, size (empty window) or unavailable (no
+//        drawable). Only shown has a nonzero display time. Separate
+//        PresentFront redraws have no source serial and only write s.
 //   s <display_s>  /  sg <display_s>     a rendered / generated frame shown
 //                                        (the host's clock; 0: dropped)
 //        one "s" a presented frame, also where it was not shown (0: the

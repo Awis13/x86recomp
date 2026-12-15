@@ -14,6 +14,23 @@
 
 namespace recomp::gfx {
 
+// The scene VS, capture variant and replay all contribute to a depth
+// equality test. Reassociation across the capture boundary can change
+// the rasterized depth by one ULP and erase a whole moving triangle.
+inline MTLCompileOptions* TemporalPositionOptions() {
+  auto options = [MTLCompileOptions new];
+  if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, *)) {
+    options.mathMode = MTLMathModeSafe;
+    options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+  } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    options.fastMathEnabled = NO;  // pre-mathMode SDK runtime
+#pragma clang diagnostic pop
+  }
+  return options;
+}
+
 inline constexpr const char* kTemporalCameraMsl = R"(
 #include <metal_stdlib>
 using namespace metal;

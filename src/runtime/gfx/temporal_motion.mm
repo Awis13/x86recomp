@@ -51,7 +51,7 @@ fragment Out mark() { return {float2(0), 1.f}; }
 
 bool TemporalMotion::Init(id<MTLDevice> device) {
   NSError* error = nil;
-  auto lib = [device newLibraryWithSource:@(kMotion) options:nil error:&error];
+  auto lib = [device newLibraryWithSource:@(kMotion) options:TemporalPositionOptions() error:&error];
   NSString* names[] = {@"motion", @"masked", @"mark", @"reactive"};
   for (int i = 0; i < 4; ++i) {
     auto pd = [MTLRenderPipelineDescriptor new];

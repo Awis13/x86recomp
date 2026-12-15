@@ -1,7 +1,11 @@
 // Temporal motion, tested with the same mask, depth and replay shaders as
-// the renderer. The triangle's simulated captures replace the game's VS.
+// the renderer. Test both a translated animated VS and isolated triangles.
 #import <Foundation/Foundation.h>
 #include "runtime/gfx/temporal_motion.h"
+#include "runtime/gfx/metal_prelude.h"
+#include "runtime/gfx/shader_compile.h"
+#include "runtime/hlsl/capture_position.h"
+#include <cstring>
 #include <cmath>
 #include <cstdio>
 
@@ -186,6 +190,158 @@ void Owners(TemporalMotion& m, id<MTLDevice> dev) {
   m.EndFrame();
 }
 
+// Exercise the translated position shader twice, as a real depth writer
+// and as a non-rasterizing capture. A synthetic blend changes with vertex
+// and time. Vary w so a difference in depth math loses whole triangles.
+void CaptureReplay(TemporalMotion& motion, id<MTLCommandQueue> queue) {
+  namespace hlsl = recomp::hlsl;
+  id<MTLDevice> dev = queue.device;
+  hlsl::Program vs;
+  vs.glsl = R"(
+layout(std140, R_FLOAT_BINDING) uniform Bones { vec4 a, b, zrow, wrow; };
+void main() {
+  vec4 v = r_fetch(0);
+  vec4 p = mix(v + a, v + b, v.z);
+  p.zw = vec2(dot(p, zrow), dot(p, wrow));
+  gl_Position = r_position(p);
+}
+)";
+  auto pipeline = [&](bool capture) -> id<MTLRenderPipelineState> {
+    std::string source = "#version 450\n" + MetalShaderPrelude(vs.stage) +
+        (capture ? MetalCaptureDefines() + hlsl::VertexWithCapturedPosition(vs) : vs.glsl);
+    std::vector<uint32_t> spirv;
+    std::string msl, log;
+    if (!GlslToSpirv(source, ShaderStage::Vertex, &spirv, &log) ||
+        !SpirvToMsl(spirv, &msl, &log, {.disable_rasterization = capture})) {
+      Check(false, log.c_str());
+      return nil;
+    }
+    NSError* error = nil;
+    auto lib = [dev newLibraryWithSource:@(msl.c_str()) options:TemporalPositionOptions() error:&error];
+    if (!lib) return nil;
+    auto pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [lib newFunctionWithName:@"main0"];
+    pd.rasterizationEnabled = !capture;
+    if (!capture) pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    return [dev newRenderPipelineStateWithDescriptor:pd error:&error];
+  };
+  auto scene = pipeline(false), capture = pipeline(true);
+  if (!scene || !capture) return Check(false, "translated depth and capture pipelines");
+  constexpr int size = 128;
+  auto texture = [&](MTLPixelFormat format) {
+    auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:size height:size mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModePrivate;
+    return [dev newTextureWithDescriptor:td];
+  };
+  auto depth = texture(MTLPixelFormatDepth32Float), mv = texture(MTLPixelFormatRG16Float);
+  auto ds = [MTLDepthStencilDescriptor new];
+  ds.depthWriteEnabled = YES;
+  ds.depthCompareFunction = MTLCompareFunctionAlways;
+  auto write = [dev newDepthStencilStateWithDescriptor:ds];
+  constexpr int cells = 24, side = cells + 1, count = side * side;
+  float vertices[3 + count][4] = {};
+  uint16_t indices[6 * cells * cells];
+  for (int j = 0; j < count; ++j) {
+    const float w = 6.3456f + .037325f * (j * 17 % 107);
+    float* v = vertices[3 + j];
+    v[0] = w * ((j % side) * (1.89f / cells) - .945f);
+    v[1] = w * ((j / side) * (1.89f / cells) - .945f);
+    v[2] = .01f * (j * 7 % 100);
+    v[3] = w;
+  }
+  for (int i = 0; i < cells * cells; ++i) {
+    const int first = i + i / cells;
+    int k = i * 6;
+    for (int offset : {0, 1, side, 1, side + 1, side}) indices[k++] = uint16_t(first + offset);
+  }
+  auto ib = [dev newBufferWithBytes:indices length:sizeof indices options:MTLResourceStorageModeShared];
+  auto storage = [dev newBufferWithLength:2 * sizeof indices options:MTLResourceStorageModeShared];
+  constexpr int bytes = size * size * 4;
+  auto read = [dev newBufferWithLength:2 * bytes options:MTLResourceStorageModeShared];
+  for (int mode : {1, 2}) {
+    auto cmd = [queue commandBuffer];
+    auto rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.depthAttachment.texture = depth;
+    rp.depthAttachment.clearDepth = 0;
+    rp.depthAttachment.loadAction = MTLLoadActionClear;
+    rp.depthAttachment.storeAction = MTLStoreActionStore;
+    auto e = [cmd renderCommandEncoderWithDescriptor:rp];
+    [e setDepthStencilState:write];
+    struct {
+      int input[16][4];
+      float pixel[4], clip[6][4];
+      int mask[4];
+      float depth[4];
+    } state = {{{0, 16, 3, 0}}, {1.f / size, 1.f / size, .00314f, -.00577f}, {}, {0, mode}, {.051f, .002f}};
+    [e setVertexBytes:&state length:sizeof state atIndex:2];
+    auto vb = [dev newBufferWithBytes:vertices length:sizeof vertices options:MTLResourceStorageModeShared];
+    [e setVertexBuffer:vb offset:0 atIndex:3];
+    for (int frame = 0; frame < 2; ++frame) {
+      const float bones[][4] = {{frame ? .02f : -.44f, .04f, 0, .0023f},
+                                {frame ? .06f : -.26f, .01f, 0, -.0311f},
+                                {.007112f, .009233f, -.009103f, .98856f}, {.007126f, .009252f, -.00912f, .99514f}};
+      [e setVertexBytes:bones length:sizeof bones atIndex:0];
+      if (frame) {
+        [e setRenderPipelineState:scene];
+        [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:std::size(indices) indexType:MTLIndexTypeUInt16
+                     indexBuffer:ib indexBufferOffset:0 instanceCount:1 baseVertex:3 baseInstance:0];
+      }
+      RtMeshKey k;
+      k.base_vertex = 3;
+      k.min_index = 3;
+      k.vertex_count = count;
+      k.primitives = std::size(indices) / 3;
+      RtGeometry g;
+      g.base_vertex = 3;
+      g.indices = indices;
+      g.primitives = k.primitives;
+      TemporalMotion::Raster raster{};
+      std::memcpy(raster.pixel, state.pixel, sizeof state.pixel);
+      std::memcpy(raster.depth, state.depth, sizeof state.depth);
+      raster.depth[3] = float(mode);
+      auto slot = motion.Add(k, g, {{}, 123, true}, raster);
+      const int range[] = {3, count, 0, 0};
+      [e setRenderPipelineState:capture];
+      [e setVertexBuffer:slot.buf offset:slot.capture_off atIndex:kMetalCaptureBuffer];
+      [e setVertexBytes:range length:sizeof range atIndex:kMetalCaptureRangeBuffer];
+      [e drawPrimitives:MTLPrimitiveTypePoint vertexStart:3 vertexCount:count];
+      motion.Match(!frame);
+      if (!frame) motion.EndFrame();
+    }
+    [e endEncoding];
+    rp.depthAttachment.loadAction = MTLLoadActionLoad;
+    rp.colorAttachments[0].texture = mv;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    e = [cmd renderCommandEncoderWithDescriptor:rp];
+    std::vector<TemporalMotion::Draw> draws;
+    auto batch = motion.Pack(false, storage, 0, draws);
+    batch.Encode(e);
+    [e endEncoding];
+    auto blit = [cmd blitCommandEncoder];
+    for (int i = 0; i < 2; ++i)
+      [blit copyFromTexture:(i ? mv : depth) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(size, size, 1) toBuffer:read destinationOffset:i * bytes
+       destinationBytesPerRow:size * 4 destinationBytesPerImage:bytes];
+    [blit endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    Check(cmd.status == MTLCommandBufferStatusCompleted, "translated replay GPU completion");
+    const auto* z = static_cast<const float*>(read.contents);
+    const auto* flow = reinterpret_cast<const _Float16*>(z + size * size);
+    int covered = 0, failed = 0;
+    for (int i = 0; i < size * size; ++i) {
+      const float dx = float(flow[2 * i]);
+      if (z[i] > 0) ++covered;
+      if (z[i] > 0 ? !(dx < -.015f && dx > -.04f) : dx != 0) ++failed;
+    }
+    std::printf("depth mode %d: %d covered, %d incorrect\n", mode, covered, failed);
+    Check(covered > 13000 && !failed, "all visible animated samples move, background stays still");
+    motion.EndFrame();
+  }
+}
+
 struct Case {
   int mode = 0;
   bool masked = true, occluded = false, behind = false, deform = false, missing = false;
@@ -243,7 +399,11 @@ void Render(TemporalMotion& m, id<MTLCommandQueue> queue, Case scenario) {
   std::vector<TemporalMotion::Draw> commands;
   auto batch = m.Pack(masked, storage, 16, commands, mask_only);
   auto motion = tex(MTLPixelFormatRG16Float), mask = tex(MTLPixelFormatR8Unorm);
-  auto scene = depth(occluded ? .125f : .25f), reference = depth((missing || behind || offscreen || excessive || mask_only) ? .25f : .7f);
+  // A one-ULP nearer surface must still reject the replay. A depth
+  // tolerance here would leak the occluded object's motion through it.
+  const float nearer = std::nextafter(.25f, mode ? 1.f : 0.f);
+  auto scene = depth(occluded ? nearer : .25f);
+  auto reference = depth((missing || behind || offscreen || excessive || mask_only) ? .25f : .7f);
   auto rp = [MTLRenderPassDescriptor renderPassDescriptor];
   rp.colorAttachments[0].texture = motion;
   rp.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -340,9 +500,11 @@ int main() {
       motion.EndFrame();
     }
     auto queue = [device newCommandQueue];
+    CaptureReplay(motion, queue);
     Render(motion, queue, {.masked = false});
     Render(motion, queue, {.mode = 1});
     Render(motion, queue, {.mode = 2, .deform = true});
+    Render(motion, queue, {.occluded = true});
     Render(motion, queue, {.mode = 2, .occluded = true});
     Render(motion, queue, {.behind = true, .deform = true});
     Render(motion, queue, {.mode = 2, .deform = true, .missing = true});
