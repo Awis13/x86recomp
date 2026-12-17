@@ -501,6 +501,18 @@ if(APPLE)
   set_tests_properties(metal_output_curve PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
+# metal_auto_hdr_test: automatic HDR (gfx/auto_hdr.h), its setting and
+# auto_hdr on the GPU against the curve written out (the GPU part skipped
+# without a Metal device); macOS.
+if(APPLE)
+  add_executable(metal_auto_hdr_test metal_auto_hdr_test.mm)
+  set_source_files_properties(metal_auto_hdr_test.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-std=c++20")
+  target_include_directories(metal_auto_hdr_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+  target_link_libraries(metal_auto_hdr_test PRIVATE "-framework Metal" "-framework Foundation")
+  add_test(NAME metal_auto_hdr COMMAND metal_auto_hdr_test)
+  set_tests_properties(metal_auto_hdr PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 # metal_archive_test: pipelines kept compiled between runs on the Metal
 # backend (gfx/metal_archive.h): found in a later archive, a damaged shard,
 # another scope, the shard cap (skipped without a Metal device); macOS.
