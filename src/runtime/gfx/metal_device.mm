@@ -9009,7 +9009,8 @@ void main() {
       // The headroom follows the brightness and the screen the window is on.
       edr_presents_ = 60;
       NSView* view = (__bridge NSView*)view_;
-      std::atomic<float>* headroom = &edr_headroom_;
+      // The block owns what it writes to: it may run after the device is gone.
+      std::shared_ptr<std::atomic<float>> headroom = edr_headroom_;
       dispatch_async(dispatch_get_main_queue(), ^{
         NSScreen* scr = view.window.screen ?: NSScreen.mainScreen;
         headroom->store(float(scr.maximumExtendedDynamicRangeColorComponentValue), std::memory_order_relaxed);
@@ -9018,7 +9019,7 @@ void main() {
 #endif
     if (hdr_.on) {
       // A quarter-second's easing at 60 fps toward the headroom read last.
-      edr_smooth_ += (edr_headroom_.load(std::memory_order_relaxed) - edr_smooth_) * 0.07f;
+      edr_smooth_ += (edr_headroom_->load(std::memory_order_relaxed) - edr_smooth_) * 0.07f;
       DrawHdrQuad(e, front, float(bw), float(bh), {0, 0, bw, bh}, float(pw), float(ph), r, !same, output_curve_,
                   hdr_mode_);
     } else {
@@ -9741,7 +9742,7 @@ void main() {
   // The screen's EDR headroom (1: none), read on the main thread every
   // second or so, and the presents since; the encoding thread's smoothed
   // value of it.
-  std::atomic<float> edr_headroom_{1.0f};
+  std::shared_ptr<std::atomic<float>> edr_headroom_ = std::make_shared<std::atomic<float>>(1.0f);
   int edr_presents_ = 0;
   float edr_smooth_ = 1.0f;
   // The scene as composited, before the HUD (HdrSnapshot), and whether this

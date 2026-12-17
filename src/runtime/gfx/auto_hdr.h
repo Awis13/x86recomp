@@ -5,8 +5,11 @@
 // with its highlights expanded into the display's headroom. Below a knee
 // the colour is the SDR one exactly (1.0 = SDR white); above it the colour
 // is scaled as a whole (its hue kept), driven by luminance and its largest
-// channel (saturated lights lift too), with a smooth start (Pumbo's
-// AdvancedAutoHDR curve). With TAA or an upscaler the HUD is left at SDR:
+// channel (saturated lights lift too), with a smooth start. The blend of
+// luminance and the largest channel is that of Pumbo's AdvancedAutoHDR
+// ("By luminance and max channel", from MaxG3D), Shaders/Pumbo/
+// AdvancedAutoHDR.fx in https://github.com/Filoppi/PumboAutoHDR, MIT,
+// Copyright (c) 2023 Filippo Tarpini: see auto_hdr.LICENSE.txt. With TAA or an upscaler the HUD is left at SDR:
 // the pixels that changed after the scene's composite (a copy taken then)
 // are not lifted, and a frame without a 3D scene (menus, loading) not at
 // all; without them (off, SMAA) the whole frame is. The peak is the
