@@ -1004,7 +1004,32 @@ late-frame rule; on an idle host wake-ups land 15-30 us (Linux) or
   guest memory; it plays silence and counts an underrun for whatever the
   ring was short of. Play cursors and position notifications advance on
   the mixer thread, in play order. RECOMP_AUDIO_MIXTHREAD=0 mixes in the
-  callback again, the old way, for A/B. runtime/audio is its own library
+  callback again, the old way, for A/B.
+  A 5.1 mix (Mixer::Open with six channels; surround.h): sources of more
+  than two channels go to it channel for channel, every other voice is
+  mixed in stereo as before (sends and reverbs included) and lands in the
+  front pair. On macOS it reaches the default device through Apple's
+  spatial mixer (spatial_output.h, spatial_chain_mac.h): the mix as an
+  ambience bed, rendered binaural for headphones (head tracking and the
+  personal profile asked for; the bed given a room first, early
+  reflections and a diffuse tail, as the renderer is anechoic and heard
+  at the head: surround.h's Room; and the back pair the back's spectral
+  cue, as the renderer leaves a sound behind with nearly the spectrum of
+  one ahead: BackCue), for the built-in speakers
+  (which drop the LFE: it is folded into the fronts at -6 dB first) or a
+  stereo pair, with
+  a peak limiter after it (the renderer's sum of six channels into two
+  can pass full scale); a device whose speaker layout has surround
+  positions takes the 5.1 as it is. The choice follows the default device
+  and its source, rate, channels and layout as they change; a device that
+  refuses its kind twice gets the mix folded to stereo, so that the mix
+  keeps being taken. The same ring and mixer thread feed it (room in the
+  ring for the largest request a device may make, its fill following the
+  device), SDL converts the ring to the device's rate, and the spatial
+  mixer adds its own latency (0.1 ms for headphones, 0.7 ms for the
+  built-in speakers, as it reports). Elsewhere (Linux, iOS, tvOS) there is
+  no spatial output and the mix stays stereo.
+  runtime/audio is its own library
   (`recomp_audio`, no HLE);
   tools/eax_capture renders with it offline to compare against
   recordings of real Creative hardware.
@@ -1030,7 +1055,10 @@ late-frame rule; on an idle host wake-ups land 15-30 us (Linux) or
 - dsound (DirectSound 8): on the same mixer, as Windows Vista and later
   implement it (software only). Buffers keep a host copy of their
   samples, updated at Unlock, and play it as a ring; the write cursor is
-  how far the mixer has read ahead. DirectSound's volume and pan law;
+  how far the mixer has read ahead. GetSpeakerConfig reports stereo, or
+  DSSPEAKER_5POINT1 with <ID>_SPATIAL_AUDIO=1 where the mix is 5.1;
+  buffers of more channels then reach it as they are (folded to stereo
+  otherwise). DirectSound's volume and pan law;
   DS3D buffers and the listener (deferred settings, rolloff) use the
   DS3D panning model above. Cones and Doppler are stored only;
   notifications and effects are not implemented.
@@ -1039,14 +1067,64 @@ late-frame rule; on an idle host wake-ups land 15-30 us (Linux) or
   same pads as game controllers, and WMI (Win32_PNPEntity DeviceIDs with
   "IG_") marks them as XInput ones, as games that pair the two (the
   DirectX SDK's IsXInputDevice) expect.
+  Beyond XInput, for a port's own use (SetPadEffects, pad_effects.h): a
+  DualSense's trigger effects and light. Where SDL's HIDAPI driver has
+  the pad (macOS, Linux, Windows) the triggers are sent as its effects
+  state. The pad reads every such state as the rumble state too (one
+  without the rumble bits is SDL's rumble stop), so the state carries
+  the motors as XInputSetState last set them, with the bits SDL itself
+  uses for the pad's firmware. The light goes through SDL, and back to
+  the colour SDL gives the pad by its player index when no colour is
+  wanted any more (SDL has no call for that, so the same colour is set).
+  On iOS and tvOS the pad is GameController's, SDL's driver for it sends
+  no effects, and the triggers are set through that framework
+  (pad_effects_ios.mm). None of this has been tried on a controller yet:
+  the encodings and the decision what to send are tested, the device
+  calls compiled.
 - winmm: multimedia timers on one timer thread, as on Windows (TimeProc
   callbacks, or SetEvent / PulseEvent on the given event).
-- binkw32: ffmpeg (Bink demuxer from memory, binkvideo/binkaudio,
-  swscale), audio into the software mixer whichever sound system the
-  game picks (BinkOpenMiles or BinkOpenDirectSound). The 1.x API up to
+- binkw32: ffmpeg (binkvideo/binkaudio, swscale; its Bink demuxer, from
+  memory, to open a movie), audio into the software mixer whichever
+  sound system the game picks (BinkOpenMiles or BinkOpenDirectSound).
+  The demuxer gives a movie's streams and frame index and is not asked
+  for packets (it reads frames in order and seeks to the first one
+  only): a frame's packets are taken from the movie's bytes at its
+  place in the index, so any frame costs what the first does.
+  BinkGetKeyFrame answers from the index by its BINKGETKEY flags.
+  BinkGoto decodes from the key frame before its target (not at all
+  with BINKGOTOQUICK) and shows none of those frames; the next
+  BinkDoFrame decodes the target. Its cost is the distance between
+  two key frames, so a movie whose only key frame is its first
+  decodes from frame 1. Bink keeps a movie's first 750 ms of sound in
+  its first frame, so the sound of the target's time on is in the
+  frames that long before it: what was queued is dropped and the
+  sound from that many frames before the target is queued (silence
+  with BINKGOTOQUICKSOUND), none of the sound of frames decoded only
+  for the picture. A frame the decoder refuses, or one the movie's
+  bytes do not hold whole, keeps the picture before it and counts as
+  a frame; after it, as after BINKGOTOQUICK, a jump starts from the
+  key frame again. BinkNextFrame on the last frame goes to the first.
+  BinkWait finds a movie's first frame and a jump's target due when
+  first asked, the frames after them a frame's time apart. When the
+  caller falls behind: Bink's documentation says only that BinkDoFrame
+  may skip decompressing a frame if the audio is falling behind the
+  video (never with BINKNOSKIP); what it does after a long stop is not
+  documented. The choice here: up to half a second behind, frames stay
+  due when they were (BinkWait says so until the movie has caught up);
+  further behind (a game that stopped), the movie goes on from the
+  frame it is at, paced from then, and its sound, which the mixer
+  played on meanwhile, is queued again for that frame as after a jump
+  (hle/bink_play.h). A movie opened by
+  name or from memory (BINKFROMMEMORY) is copied when opened. One at
+  the position of a file handle of the game's (BINKFILEHANDLE: movies
+  of up to a gigabyte inside a resource file) is mapped read-only
+  until BinkClose, so opening reads its header, frame index and first
+  frames only; the handle is neither moved nor closed, and a file that
+  cannot be mapped gives no movie. The 1.x API up to
   Bink 1.8's: sound tracks by ID (BINKSNDTRACK, the track list in the
-  BINK struct), per-track volume, BinkCopyToBufferRect, BinkGoto,
-  BinkGetRealtime.
+  BINK struct), per-track volume, BinkCopyToBufferRect,
+  BinkGetRealtime; of 1.9's, the game's own frame buffers
+  (BinkRegisterFrameBuffers) and BinkShouldSkip.
 - wmvcore: the Windows Media Format SDK's synchronous reader
   (WMCreateSyncReader) on ffmpeg, for games that play the player's own
   music files: one audio stream decoded to 16-bit stereo PCM at the

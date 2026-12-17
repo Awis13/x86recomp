@@ -104,4 +104,6 @@ MIT (see [LICENSE](LICENSE)). Dependencies keep their own licences:
 Berkeley SoftFloat 3e (BSD-3-Clause) and Zydis (MIT) are fetched at
 build time; SDL3 (zlib), DXVK (zlib), ffmpeg (LGPL, linked
 dynamically) and LLVM's demangler (Apache-2.0 with LLVM
-exception) come from your system.
+exception) come from your system. The SMAA shader (MIT) and the
+automatic HDR curve's blend from PumboAutoHDR (MIT) carry their notices
+next to them in `src/runtime/gfx`.

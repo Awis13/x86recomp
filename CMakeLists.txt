@@ -167,6 +167,16 @@ if(FFMPEG_FOUND)
     src/runtime/audio/digital_reverb.cpp
     src/runtime/audio/miles65.cpp
     src/runtime/audio/eax.cpp)
+  # The 5.1 mix through the host's spatial renderer (spatial_output.h):
+  # macOS's spatial mixer; elsewhere none, and the mix stays stereo.
+  if(APPLE AND NOT RECOMP_IOS)
+    target_sources(recomp_audio PRIVATE src/runtime/audio/spatial_output_mac.cpp
+                   src/runtime/audio/spatial_chain_mac.cpp)
+    target_link_libraries(recomp_audio PRIVATE "-framework AudioToolbox" "-framework CoreAudio"
+                          "-framework CoreFoundation")
+  else()
+    target_sources(recomp_audio PRIVATE src/runtime/audio/spatial_output_none.cpp)
+  endif()
   target_include_directories(recomp_audio PUBLIC src)
   target_compile_features(recomp_audio PUBLIC cxx_std_20)
   target_link_libraries(recomp_audio PUBLIC SDL3::SDL3 PkgConfig::FFMPEG
@@ -190,7 +200,9 @@ if(FFMPEG_FOUND)
   target_link_libraries(recomp_dsound PUBLIC recomp_runtime recomp_audio)
 
   # Bink video (binkw32) on ffmpeg; audio through the Miles mixer.
-  add_library(recomp_bink SHARED src/runtime/hle/binkw32.cpp)
+  add_library(recomp_bink SHARED src/runtime/hle/binkw32.cpp
+              src/runtime/hle/bink_play.cpp
+              src/runtime/hle/bink_source.cpp)
   target_link_libraries(recomp_bink PUBLIC recomp_mss32)
 
   # The Windows Media Format SDK's synchronous reader (wmvcore) on ffmpeg:
@@ -207,7 +219,8 @@ add_library(recomp_hlsl SHARED
   src/runtime/hlsl/check.cpp
   src/runtime/hlsl/glsl.cpp
   src/runtime/hlsl/hlsl.cpp
-  src/runtime/hlsl/bytecode.cpp)
+  src/runtime/hlsl/bytecode.cpp
+  src/runtime/hlsl/capture_position.cpp)
 target_include_directories(recomp_hlsl PUBLIC src)
 target_compile_features(recomp_hlsl PUBLIC cxx_std_20)
 if(NOT RECOMP_IOS)
@@ -223,7 +236,10 @@ add_library(recomp_gfx SHARED
   src/runtime/gfx/format.cpp
   src/runtime/gfx/device.cpp
   src/runtime/gfx/gpu_device.cpp
-  src/runtime/gfx/shader_compile.cpp)
+  src/runtime/gfx/shader_compile.cpp
+  src/runtime/gfx/target_size.cpp
+  src/runtime/gfx/frame_log.cpp
+  src/runtime/achievements.cpp)
 target_include_directories(recomp_gfx PUBLIC src)
 target_compile_features(recomp_gfx PUBLIC cxx_std_20)
 # Shaders translated at run time (Direct3D 9) are compiled then: glslang
@@ -237,12 +253,29 @@ if(APPLE)
   find_package(spirv_cross_glsl CONFIG REQUIRED)
   find_package(spirv_cross_msl CONFIG REQUIRED)
   target_link_libraries(recomp_gfx PRIVATE spirv-cross-msl)
-  # The Metal backend (Objective-C++, ARC).
-  target_sources(recomp_gfx PRIVATE src/runtime/gfx/metal_device.mm)
-  set_source_files_properties(src/runtime/gfx/metal_device.mm
+  # The Metal backend (Objective-C++, ARC), its pipeline archive
+  # (gfx/metal_archive.h), its ray-traced scene, shadows and reflections
+  # (gfx/rt_scene.h, gfx/rt_alpha.h, gfx/rt_shadow.h, gfx/rt_reflection.h,
+  # gfx/rt_forward_reflection.h), the accumulation of sparsely traced terms
+  # (gfx/rt_accumulate.h) and MetalFX's denoiser of the lit scene
+  # (gfx/rt_denoise.h). prewarm.mm: PrewarmCaches (gfx/prewarm.h), for
+  # launchers.
+  target_sources(recomp_gfx PRIVATE src/runtime/gfx/metal_device.mm src/runtime/gfx/metal_archive.mm
+                 src/runtime/gfx/prewarm.mm src/runtime/gfx/rt_scene.mm
+                 src/runtime/gfx/rt_alpha.mm src/runtime/gfx/rt_shadow.mm src/runtime/gfx/rt_reflection.mm
+                 src/runtime/gfx/rt_forward_reflection.mm src/runtime/gfx/rt_denoise.mm
+                 src/runtime/gfx/rt_accumulate.mm src/runtime/gfx/rt_many_lights.mm src/runtime/gfx/rt_occlusion.mm src/runtime/gfx/rt_fog.mm
+                 src/runtime/gfx/flight_recorder.mm)
+  set_source_files_properties(src/runtime/gfx/metal_device.mm src/runtime/gfx/metal_archive.mm
+    src/runtime/gfx/prewarm.mm src/runtime/gfx/rt_scene.mm
+    src/runtime/gfx/rt_alpha.mm src/runtime/gfx/rt_shadow.mm src/runtime/gfx/rt_reflection.mm
+    src/runtime/gfx/rt_forward_reflection.mm src/runtime/gfx/rt_denoise.mm src/runtime/gfx/rt_accumulate.mm
+    src/runtime/gfx/rt_many_lights.mm src/runtime/gfx/rt_occlusion.mm src/runtime/gfx/rt_fog.mm
+    src/runtime/gfx/flight_recorder.mm
     TARGET_DIRECTORY recomp_gfx PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-std=c++20")
   target_link_libraries(recomp_gfx PRIVATE "-framework Metal" "-framework MetalFX"
-                        "-framework QuartzCore" "-framework Foundation")
+                        "-framework QuartzCore" "-framework Foundation" "-framework AVFoundation"
+                        "-framework CoreMedia" "-framework CoreVideo")
   if(RECOMP_IOS)
     target_link_libraries(recomp_gfx PRIVATE "-framework UIKit")
   else()
@@ -327,6 +360,13 @@ target_link_libraries(recomp_d3d7 PUBLIC recomp_runtime recomp_gfx)
 # DirectInput game controllers are XInput pads.
 add_library(recomp_xinput SHARED src/runtime/hle/xinput.cpp src/runtime/hle/wbem.cpp)
 target_link_libraries(recomp_xinput PUBLIC recomp_runtime)
+if(RECOMP_IOS)
+  # A DualSense's triggers through GameController (Objective-C++, ARC).
+  target_sources(recomp_xinput PRIVATE src/runtime/hle/pad_effects_ios.mm)
+  set_source_files_properties(src/runtime/hle/pad_effects_ios.mm
+    TARGET_DIRECTORY recomp_xinput PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-std=c++20")
+  target_link_libraries(recomp_xinput PRIVATE "-framework GameController" "-framework Foundation")
+endif()
 
 # DirectInput 8 (keyboard and mouse) on the event pump's raw input; it
 # lists the XInput pads as game controllers.
@@ -369,8 +409,11 @@ add_library(recomp_online SHARED src/runtime/hle/galaxy64.cpp)
 target_link_libraries(recomp_online PUBLIC recomp_runtime)
 
 # Games for Windows - LIVE (xlive.dll), answering as an offline local profile.
+# Achievement forwarding calls into recomp_gfx, where a port installs its
+# handler (runtime/achievements.h). With none installed the calls stay the
+# old success-and-discard.
 add_library(recomp_xlive SHARED src/runtime/hle/xlive.cpp)
-target_link_libraries(recomp_xlive PUBLIC recomp_runtime)
+target_link_libraries(recomp_xlive PUBLIC recomp_runtime PRIVATE recomp_gfx)
 
 # SDL2.dll for x64 guests that link it themselves, on the host's SDL3.
 add_library(recomp_sdl2 SHARED src/runtime/hle/sdl2.cpp src/runtime/hle/sdl2_video.cpp)
