@@ -18,6 +18,12 @@ target_compile_options(x87_fast_test PRIVATE -O2 ${RECOMP_X87_FP_FLAGS})
 add_test(NAME x87_fast COMMAND x87_fast_test)
 set_tests_properties(x87_fast PROPERTIES TIMEOUT 300)
 
+# depth_clear_test: the Metal backend's two depth clear savings
+# (gfx/depth_clear.h), off unless switched on; portable.
+add_executable(depth_clear_test depth_clear_test.cpp)
+target_include_directories(depth_clear_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+add_test(NAME depth_clear COMMAND depth_clear_test)
+
 # sse_host_test: the RECOMP_SSE_HOST forms in sse.h against the SSE
 # model, on edge values and random bits; portable.
 add_executable(sse_host_test sse_host_test.cpp)

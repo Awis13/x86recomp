@@ -85,6 +85,7 @@
 #include "runtime/gfx/metal_new_target.h"
 #include "runtime/gfx/metal_prelude.h"
 #include "runtime/gfx/auto_hdr.h"
+#include "runtime/gfx/depth_clear.h"
 #include "runtime/gfx/output_curve.h"
 #include "runtime/gfx/rcas.h"
 #include "runtime/gfx/reversed_z.h"
@@ -625,6 +626,8 @@ class MetalDevice final : public Device {
       // RECOMP_OUTPUT_CURVE=bt709|<power>: the curve the finished frame,
       // the HUD with it, goes through to the window (output_curve.h).
       output_curve_ = ParseOutputCurve(std::getenv("RECOMP_OUTPUT_CURVE"));
+      // RECOMP_SKIP_CLEARED_DEPTH_COPY, RECOMP_DEPTH_ONLY_CLEAR (depth_clear.h).
+      depth_clear_ = DepthClearOptionsFromEnv();
       if (output_curve_.kind == OutputCurve::kBt709)
         std::fprintf(stderr, "gfx: output curve: sRGB decoded, BT.709 encoded\n");
       else if (output_curve_.kind == OutputCurve::kPower)
@@ -7741,7 +7744,7 @@ void main() {
   // Ends the encoders, first running a pending whole-target clear.
   void Settle() {
     if (!enc_open_ && clear_flags_ && pass_.color[0]) {
-      const bool depth_only = !(clear_flags_ & 1) && (clear_flags_ & 6) && pass_.depth != nil;
+      const bool depth_only = DepthOnlyClear(depth_clear_, clear_flags_, pass_.depth != nil);
       BeginPassEncoder(depth_only);
     }
     EndEncoders();
@@ -7843,9 +7846,9 @@ void main() {
       pd.targets = pass_.targets;
     }
     pd.depth = pass_.depth;
-    if (pass_.proxy && !bare) {
+    if (pass_.proxy && PassMakesProxy(depth_clear_, bare)) {
       id<MTLTexture> c0 = pass_.color[0];
-      const bool clearing_depth = (clear_flags_ & 2) != 0;
+      const bool clearing_depth = SkipProxyCopy(depth_clear_, clear_flags_);
       bool skipped_copy = false;
       pd.depth = DepthProxy(pass_.depth, std::max<NSUInteger>(1, c0.width >> pass_.level[0]),
                             std::max<NSUInteger>(1, c0.height >> pass_.level[0]), clearing_depth, &skipped_copy);
@@ -9759,6 +9762,7 @@ void main() {
   id<MTLComputePipelineState> taa_pipe_ = nil, rcas_pipe_ = nil;  // EnsureTaa; EnsureSharpen
   float sharpness_ = 0.5f;  // RECOMP_SHARPNESS
   OutputCurve output_curve_;  // RECOMP_OUTPUT_CURVE
+  DepthClearOptions depth_clear_;  // RECOMP_SKIP_CLEARED_DEPTH_COPY, RECOMP_DEPTH_ONLY_CLEAR
   AutoHdr hdr_;               // RECOMP_HDR
   // The screen's EDR headroom (1: none), read on the main thread every
   // second or so, and the presents since; the encoding thread's smoothed
