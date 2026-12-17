@@ -82,6 +82,22 @@ void Lists() {
   // to that floor.
   Expect(recomp::BuildModeSizes(800, 480, Parsed("1024x600,1025x600")),
          "640x480 800x480 800x600 1024x600 1024x768", "small desktop");
+  // Two displays, the larger one secondary: its size is offered and the
+  // limit is its own; one display alone gives the same list as before.
+  Expect(recomp::BuildModeSizesForDisplays(2560, 1600, {}, {{2560, 1600}, {3840, 2160}}),
+         "640x480 800x600 1024x768 1152x864 1280x720 1280x960 1280x1024 1366x768 1600x900 "
+         "1600x1200 1920x1080 1920x1200 2560x1080 2560x1440 2560x1600 3440x1440 3840x2160",
+         "two displays, the larger secondary");
+  Expect(recomp::BuildModeSizesForDisplays(2560, 1600, {}, {{2560, 1600}}), Text(recomp::BuildModeSizes(2560, 1600, {})).c_str(),
+         "one display: the list as before");
+  // Displays of different shapes: the limit takes the width of one and the
+  // height of the other, but that combined size is no mode of its own.
+  Expect(recomp::BuildModeSizesForDisplays(1920, 1200, {}, {{1920, 1200}, {2560, 1080}}),
+         "640x480 800x600 1024x768 1152x864 1280x720 1280x960 1280x1024 1366x768 1600x900 "
+         "1600x1200 1920x1080 1920x1200 2560x1080",
+         "a wide and a tall display: no size made of both");
+  Expect(recomp::BuildModeSizesForDisplays(1280, 800, {}, {{0, 0}, {-1, 900}, {1280, 800}}),
+         Text(recomp::BuildModeSizes(1280, 800, {})).c_str(), "a display without a size is left out");
 }
 
 }  // namespace
