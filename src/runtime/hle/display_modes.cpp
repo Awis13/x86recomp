@@ -53,4 +53,26 @@ std::vector<ModeSize> BuildModeSizes(int desktop_w, int desktop_h,
   return v;
 }
 
+std::vector<ModeSize> BuildModeSizesForDisplays(int desktop_w, int desktop_h,
+                                                const std::vector<ModeSize>& extra,
+                                                const std::vector<ModeSize>& displays) {
+  std::vector<ModeSize> sizes = extra;
+  int mw = desktop_w, mh = desktop_h;
+  for (const ModeSize& d : displays) {
+    if (d.w <= 0 || d.h <= 0) continue;
+    sizes.push_back(d);
+    mw = std::max(mw, d.w);
+    mh = std::max(mh, d.h);
+  }
+  std::vector<ModeSize> v = BuildModeSizes(mw, mh, sizes);
+  // The limit's own size is a mode only where a display has it.
+  if (mw != desktop_w || mh != desktop_h) {
+    bool real = false;
+    for (const ModeSize& d : displays) real |= d.w == mw && d.h == mh;
+    if (!real)
+      v.erase(std::remove_if(v.begin(), v.end(), [&](const ModeSize& s) { return s.w == mw && s.h == mh; }), v.end());
+  }
+  return v;
+}
+
 }  // namespace recomp

@@ -117,9 +117,6 @@ struct Window {
   // Host fullscreen (UpdateFullscreen), entered for a screen of fs_w x fs_h.
   bool fullscreen = false;
   int fs_w = 0, fs_h = 0;
-  // The player left host fullscreen (Alt+Enter or the system's switch):
-  // a plain host window, movable to another display, until asked back.
-  bool user_windowed = false;
   SDL_Window* sdl = nullptr;
   // Built-in controls (see "built-in control classes"): the text is
   // `title`; selection, font, image and check state are kept here.
@@ -164,6 +161,9 @@ Clip g_clip;
 std::atomic<bool> g_pointer_freed{false};  // read by DirectInput's thread too
 // The window SetRelativeMouse was last asked to grab (clip or DirectInput).
 std::atomic<SDL_Window*> g_relative_wanted{nullptr};
+// SetRelativeMouse runs on the main thread (clip, FreePointer) and on
+// DirectInput's: its check and set, and the count on iOS, under one lock.
+std::recursive_mutex g_relative_mu;
 uint32_t g_capture = 0;  // SetCapture
 
 // RegisterHotKey: a matching key press becomes WM_HOTKEY instead of a key
@@ -464,7 +464,6 @@ void ActivateApp(uint32_t hwnd, bool active) {
   Post(hwnd, active ? WM_SETFOCUS : WM_KILLFOCUS, 0, 0);
 }
 
-void SetUserWindowed(uint32_t hwnd, bool on);
 GameConfig::Fullscreen FullscreenPolicy();
 
 int ToPoints(SDL_Window* sdl, int px);
@@ -497,12 +496,12 @@ void SizePlayerWindow(SDL_Window* sdl, int pw, int ph) {
 bool PlayerWindow(uint32_t hwnd) {
   std::lock_guard<std::recursive_mutex> l(g_mu);
   Window* w = Win(hwnd);
-  return w && !w->fullscreen &&
-         (w->user_windowed || FullscreenPolicy() == GameConfig::Fullscreen::Window);
+  return w && !w->fullscreen && FullscreenPolicy() == GameConfig::Fullscreen::Window;
 }
 
 void FreePointer(uint32_t hwnd, bool freed) {
   if (g_pointer_freed == freed || (freed && !PlayerWindow(hwnd))) return;
+  std::lock_guard<std::recursive_mutex> l(g_relative_mu);
   g_pointer_freed = freed;
   SDL_Window* w = g_relative_wanted;
   if (w && !Background()) {
@@ -511,8 +510,7 @@ void FreePointer(uint32_t hwnd, bool freed) {
   }
 }
 
-// Windows the player sizes and moves freely (the window policy, or a
-// fullscreen left by the player): the frame is fitted to the host window
+// Windows the player sizes and moves freely (the window policy): the frame is fitted to the host window
 // (MapToClient), and the system's fullscreen switch fills that display.
 SDL_WindowFlags PlayerSizedFlag() {
   return FullscreenPolicy() == GameConfig::Fullscreen::Window ? SDL_WINDOW_RESIZABLE : 0;
@@ -520,22 +518,6 @@ SDL_WindowFlags PlayerSizedFlag() {
 
 void HandleSdlEvent(const SDL_Event& e) {
   switch (e.type) {
-    // The system's own fullscreen switch (green button, ⌃⌘F): leaving a
-    // fullscreen we entered keeps the window a window until the player
-    // enters fullscreen again.
-    case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
-    case SDL_EVENT_WINDOW_ENTER_FULLSCREEN: {
-      const bool leave = e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN;
-      uint32_t h = HwndForSdl(e.window.windowID);
-      bool by_player;
-      {
-        std::lock_guard<std::recursive_mutex> l(g_mu);
-        Window* w = Win(h);
-        by_player = w && (leave ? w->fullscreen : w->user_windowed);
-      }
-      if (by_player) SetUserWindowed(h, leave);
-      break;
-    }
     case SDL_EVENT_QUIT: {
       std::lock_guard<std::recursive_mutex> l(g_mu);
       std::fprintf(stderr, "user32: host quit request: WM_CLOSE to the game's windows\n");
@@ -597,16 +579,6 @@ void HandleSdlEvent(const SDL_Event& e) {
       bool alt = g_key_down[0x12];
       if (down && (e.key.scancode == SDL_SCANCODE_LGUI || e.key.scancode == SDL_SCANCODE_RGUI))
         FreePointer(h, true);
-      if (down && !was_down && alt && gvk == 0x0D) {  // Alt+Enter: fullscreen on/off
-        bool on;
-        {
-          std::lock_guard<std::recursive_mutex> l(g_mu);
-          Window* w = Win(h);
-          on = w && !w->user_windowed;
-        }
-        SetUserWindowed(h, on);
-        break;
-      }
       bool sys = alt || gvk == 0x79 /* F10 */ || gvk == 0x12;
       if (alt) lp |= 1u << 29;
       if (down) {
@@ -860,7 +832,7 @@ void UpdateFullscreen(uint32_t hwnd) {
     std::lock_guard<std::recursive_mutex> l(g_mu);
     Window* w = Win(hwnd);
     if (!w || !w->sdl) return;
-    want = FullscreenPolicy() != F::Window && !w->user_windowed && CoversScreen(*w);
+    want = FullscreenPolicy() != F::Window && CoversScreen(*w);
     own_mode = w->mode_w != 0;
     ScreenFor(*w, &sw, &sh);
     // (Also when the host window left fullscreen by itself.)
@@ -937,28 +909,6 @@ void UpdateFullscreenAll() {
       if (w.sdl && !w.destroyed) hwnds.push_back(h);
   }
   for (uint32_t h : hwnds) UpdateFullscreen(h);
-}
-
-// on: leave host fullscreen for a plain window of the client's size; off:
-// fullscreen again where the window now is (UpdateFullscreen decides).
-void SetUserWindowed(uint32_t hwnd, bool on) {
-  SDL_Window* sdl;
-  int cw, ch;
-  {
-    std::lock_guard<std::recursive_mutex> l(g_mu);
-    Window* w = Win(hwnd);
-    if (!w || !w->sdl || w->user_windowed == on) return;
-    w->user_windowed = on;
-    if (on) w->fullscreen = false;
-    sdl = w->sdl;
-    GameClientSize(*w, &cw, &ch);
-  }
-  SDL_SetWindowResizable(sdl, on || PlayerSizedFlag());
-  if (on) {
-    SDL_SetWindowFullscreen(sdl, false);
-    SizePlayerWindow(sdl, cw, ch);
-  }
-  UpdateFullscreen(hwnd);
 }
 
 }  // namespace
@@ -1430,23 +1380,21 @@ std::vector<ModeSize> DisplayModeSizes() {
     return v;
   }();
   EnsureSdlVideo();
-  // Every display's own size too, and nothing above the largest display:
-  // fullscreen follows the window, so a bigger second display can be filled.
-  std::vector<ModeSize> sizes = extra;
-  int mw = g_desktop_w, mh = g_desktop_h;
+  // Under the window policy, every display's own size too, and nothing
+  // above the largest display: the window is the player's to move, and the
+  // system's fullscreen fills the display it is on.
+  if (FullscreenPolicy() != GameConfig::Fullscreen::Window) return BuildModeSizes(g_desktop_w, g_desktop_h, extra);
+  std::vector<ModeSize> displays;
   int n = 0;
   if (SDL_DisplayID* ids = SDL_GetDisplays(&n)) {
     for (int i = 0; i < n; i++)
       if (const SDL_DisplayMode* m = SDL_GetDesktopDisplayMode(ids[i])) {
         const float d = m->pixel_density > 0 ? m->pixel_density : 1.0f;
-        const int w = int(std::lround(float(m->w) * d)), h = int(std::lround(float(m->h) * d));
-        sizes.push_back({w, h});
-        mw = std::max(mw, w);
-        mh = std::max(mh, h);
+        displays.push_back({int(std::lround(float(m->w) * d)), int(std::lround(float(m->h) * d))});
       }
     SDL_free(ids);
   }
-  return BuildModeSizes(mw, mh, sizes);
+  return BuildModeSizesForDisplays(g_desktop_w, g_desktop_h, extra, displays);
 }
 
 void ClientAreaSize(uint32_t hwnd, int* w, int* h) {
@@ -1488,6 +1436,7 @@ void RefreshPointerStyle(SDL_Window* w) {
 
 void SetRelativeMouse(SDL_Window* w, bool on) {
   if (!w) return;
+  std::lock_guard<std::recursive_mutex> l(g_relative_mu);
   if (on) g_relative_wanted = w;
   else {
     SDL_Window* was = w;  // only if it is still this window's

@@ -24,4 +24,11 @@ bool ParseModeSizes(const char* text, std::vector<ModeSize>* out);
 std::vector<ModeSize> BuildModeSizes(int desktop_w, int desktop_h,
                                      const std::vector<ModeSize>& extra);
 
+// The same with more than one display (a window the player moves between
+// them): each display's own size is offered too, and the limit is the
+// largest display's width and height.
+std::vector<ModeSize> BuildModeSizesForDisplays(int desktop_w, int desktop_h,
+                                                const std::vector<ModeSize>& extra,
+                                                const std::vector<ModeSize>& displays);
+
 }  // namespace recomp
