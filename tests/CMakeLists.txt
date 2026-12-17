@@ -24,6 +24,12 @@ add_executable(depth_clear_test depth_clear_test.cpp)
 target_include_directories(depth_clear_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
 add_test(NAME depth_clear COMMAND depth_clear_test)
 
+# xlive_net_test: system link's parts without sockets (hle/xlive_net.h);
+# portable.
+add_executable(xlive_net_test xlive_net_test.cpp)
+target_include_directories(xlive_net_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+add_test(NAME xlive_net COMMAND xlive_net_test)
+
 # sse_host_test: the RECOMP_SSE_HOST forms in sse.h against the SSE
 # model, on edge values and random bits; portable.
 add_executable(sse_host_test sse_host_test.cpp)

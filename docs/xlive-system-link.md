@@ -28,6 +28,11 @@ Observed in a title that hosts and joins system-link sessions:
 
 ## What the HLE answers
 
+All of this is off unless `<ID>_NET_LAN=1` (a port sets it from its
+launcher). Without it the answers are an offline PC's, as before: the
+XNADDR is 127.0.0.1, the profile is "Player" with xliveless's XUID,
+`XNetQosLookup` fails, and this file opens no socket of its own.
+
 - **XNADDR** (`XNetGetTitleXnAddr`, the host address in `XSessionCreate`):
   `ina` the LAN address, `inaOnline` the address beyond this network (see
   below), `wPortOnline` the VDP socket's real UDP port, `abEnet` six bytes
@@ -36,11 +41,18 @@ Observed in a title that hosts and joins system-link sessions:
   and port) gets 10.250.x.y, as XNet's secure addresses would. VDP
   `sendto` to a stand-in goes to the peer's real address and port; VDP
   `recvfrom` from a peer reports its stand-in and the VDP port the title
-  bound. `getsockname` reports the bound port too. With
+  bound. `getsockname` reports the bound port too. At most 64 peers get
+  one; packets from others past that come from 0.0.0.0. With
   `<ID>_NET_PORT_OFFSET` the real port moves (two copies on one machine).
 - **QoS** (`XNetQosListen`, `XNetQosLookup`): over UDP on the VDP port +
   20000. `XNQ?` asks for the published data, `XNQ!` + data answers. The
-  lookup completes at once with `COMPLETE | TARGET_CONTACTED |
+  responder listens from `XNetQosListen` with `ENABLE` or `XSessionCreate`
+  to `XNetQosListen` with `DISABLE` or `XSessionDelete`, and answers only
+  senders on this machine's networks (a VPN's 100.64.0.0/10 counts when
+  this machine has an address there), `<ID>_NET_HOSTS` and peers already
+  seen, ten answers a second each at most. An answer counts only from the
+  address and port asked. The lookup asks every host at once and
+  completes with `COMPLETE | TARGET_CONTACTED |
   DATA_RECEIVED`, 3 probes, the measured RTT and 100 Mbit/s each way.
   A title that gets no answer reads the XNQOS block as empty; a failed
   `XNetQosLookup` made one crash, so the HLE always fills it.

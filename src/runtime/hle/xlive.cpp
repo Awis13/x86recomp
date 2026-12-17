@@ -45,6 +45,7 @@
 #include "runtime/achievements.h"
 #include "runtime/hle/hle.h"
 #include "runtime/hle/kernel32_state.h"
+#include "runtime/hle/xlive_net.h"
 #include "runtime/log.h"
 #include "runtime/runtime.h"
 
@@ -237,6 +238,8 @@ uint64_t Ws2(Ctx& c, const char* name, int nargs) {
 // for the data the host published with XNetQosListen ("XNQ!" + data);
 // "XNP?" asks who answers ("XNP!" + the 6-byte id in its XNADDR's abEnet).
 //
+// Off unless NET_LAN=1: without it the answers are those of an offline PC
+// (127.0.0.1, the profile "Player", no socket of this file's own).
 // Settings (Env): NET_NAME (the player's name, else the host name),
 // NET_HOSTS (hosts to search directly: addresses or names, separated by
 // commas or spaces), NET_IP and NET_IP2 (the LAN and beyond-the-network
@@ -246,8 +249,16 @@ uint64_t Ws2(Ctx& c, const char* name, int nargs) {
 
 namespace {
 
+namespace xn = xlive_net;
 constexpr uint16_t kQosPortDelta = 20000;
-constexpr uint32_t kStandInNet = 0x0AFA0000;  // 10.250.0.0/16 (host order)
+
+bool NetOn() {
+  static const bool on = [] {
+    const char* v = Env("NET_LAN");
+    return v && v[0] == '1' && !v[1];
+  }();
+  return on;
+}
 
 uint32_t EnvU32(const char* name, uint32_t def) {
   const char* v = Env(name);
@@ -311,16 +322,7 @@ uint32_t LocalAddr() {
 const std::vector<uint32_t>& DirectHosts() {
   static const std::vector<uint32_t> hosts = [] {
     std::vector<uint32_t> out;
-    const char* v = Env("NET_HOSTS");
-    if (!v) return out;
-    std::string all = v;
-    for (char& ch : all)
-      if (ch == ',' || ch == ';' || ch == '\t' || ch == '\n' || ch == '\r') ch = ' ';
-    for (size_t pos = 0; pos < all.size();) {
-      const size_t end = std::min(all.find(' ', pos), all.size());
-      const std::string name = all.substr(pos, end - pos);
-      pos = end + 1;
-      if (name.empty()) continue;
+    for (const std::string& name : xn::HostNames(Env("NET_HOSTS"))) {
       addrinfo hints{}, *res = nullptr;
       hints.ai_family = AF_INET;
       hints.ai_socktype = SOCK_DGRAM;
@@ -387,20 +389,9 @@ uint32_t SecondAddr() {
 
 std::string PlayerName() {
   static const std::string n = [] {
-    std::string s;
-    if (const char* v = Env("NET_NAME"); v && *v) {
-      s = v;
-    } else {
-      char h[256] = {};
-      gethostname(h, sizeof h - 1);
-      s = h;
-      if (auto dot = s.find('.'); dot != std::string::npos) s.resize(dot);
-      for (char& ch : s)
-        if (ch == '-' || ch == '_') ch = ' ';
-    }
-    s = s.substr(0, 15);  // XUSER_NAME_SIZE - 1
-    while (!s.empty() && s.back() == ' ') s.pop_back();
-    return s.empty() ? std::string(kUserName) : s;
+    char h[256] = {};
+    gethostname(h, sizeof h - 1);
+    return xn::PlayerName(Env("NET_NAME"), h, kUserName);
   }();
   return n;
 }
@@ -451,35 +442,25 @@ uint16_t XnAddrPort(gaddr xna) {
 }
 
 // Peers: stand-in address <-> (real address, real port), network order.
-struct Peer {
-  uint32_t ina;
-  uint16_t port;
-};
+using Peer = xn::Peer;
 std::mutex g_net_mu;
-std::vector<Peer> g_peers;  // g_peers[i] is the stand-in kStandInNet + i + 1
+xn::StandIns g_peers;  // keys and values in network order, stand-ins in host order
 std::set<uint32_t> g_vdp;   // the guest's VDP sockets
 std::vector<uint8_t> g_qos_data;  // published with XNetQosListen
 
+// 0 when the table is full and the peer is new.
 uint32_t StandInFor(uint32_t ina, uint16_t port) {
   std::lock_guard lk(g_net_mu);
-  size_t i = 0;
-  for (; i < g_peers.size(); i++)
-    if (g_peers[i].ina == ina && g_peers[i].port == port) break;
-  if (i == g_peers.size()) {
-    g_peers.push_back({ina, port});
-    NetLog("peer %zu is %s:%u\n", i + 1, AddrText(ina).c_str(), ntohs(port));
-  }
-  return htonl(kStandInNet + uint32_t(i + 1));
+  const size_t before = g_peers.size();
+  const uint32_t h = g_peers.For(ina, port);
+  if (!h) return 0;
+  if (g_peers.size() != before) NetLog("peer %zu is %s:%u\n", g_peers.size(), AddrText(ina).c_str(), ntohs(port));
+  return htonl(h);
 }
 
 bool RealFor(uint32_t stand_in, Peer* out) {
-  const uint32_t h = ntohl(stand_in);
-  if ((h & 0xFFFF0000u) != kStandInNet) return false;
   std::lock_guard lk(g_net_mu);
-  const uint32_t i = (h & 0xFFFF) - 1;
-  if (i >= g_peers.size()) return false;
-  *out = g_peers[i];
-  return true;
+  return g_peers.Real(ntohl(stand_in), out);
 }
 
 bool IsVdp(uint32_t s) {
@@ -508,10 +489,71 @@ void RandomBytes(uint8_t* b, size_t n) {
   for (size_t i = 0; i < n; i++) b[i] = uint8_t(rd());
 }
 
-// Answers QoS requests and probes, from the first XNADDR on.
-void QosServe() {
+// The networks this machine is on (host order), for whom to answer.
+std::vector<xn::Net> LocalNets() {
+  std::vector<xn::Net> out;
+  ifaddrs* list = nullptr;
+  if (getifaddrs(&list) != 0) return out;
+  for (ifaddrs* i = list; i; i = i->ifa_next) {
+    if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !i->ifa_netmask) continue;
+    if (!(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
+    out.push_back({ntohl(reinterpret_cast<sockaddr_in*>(i->ifa_addr)->sin_addr.s_addr),
+                   ntohl(reinterpret_cast<sockaddr_in*>(i->ifa_netmask)->sin_addr.s_addr)});
+  }
+  freeifaddrs(list);
+  return out;
+}
+
+// Answers QoS requests and probes while a session is hosted or joined
+// (StartResponder to StopResponder): only senders on this machine's
+// networks, direct hosts and peers, ten answers a second each at most.
+std::mutex g_responder_mu;
+std::thread g_responder;
+std::atomic<bool> g_responder_stop{false};
+
+void QosServe(int fd) {
+  const std::vector<xn::Net> nets = LocalNets();
+  std::vector<uint32_t> hosts;
+  for (uint32_t h : DirectHosts()) hosts.push_back(ntohl(h));
+  xn::RateLimit limit;
+  uint8_t buf[64];
+  while (!g_responder_stop) {
+    sockaddr_in from{};
+    socklen_t fl = sizeof from;
+    const ssize_t n = recvfrom(fd, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &fl);
+    if (n < 4) continue;  // the timeout: look at the stop flag
+    const uint32_t who = ntohl(from.sin_addr.s_addr);
+    bool known;
+    {
+      std::lock_guard lk(g_net_mu);
+      known = xn::Answerable(who, nets, hosts, g_peers);
+    }
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (!known || !limit.Allow(who, now)) continue;
+    if (!std::memcmp(buf, "XNP?", 4)) {
+      uint8_t out[10] = {'X', 'N', 'P', '!'};
+      OwnEnet(out + 4);
+      sendto(fd, out, sizeof out, 0, reinterpret_cast<sockaddr*>(&from), fl);
+    } else if (!std::memcmp(buf, "XNQ?", 4)) {
+      std::vector<uint8_t> out = {'X', 'N', 'Q', '!'};
+      {
+        std::lock_guard lk(g_net_mu);
+        out.insert(out.end(), g_qos_data.begin(), g_qos_data.end());
+      }
+      sendto(fd, out.data(), out.size(), 0, reinterpret_cast<sockaddr*>(&from), fl);
+    }
+  }
+  close(fd);
+}
+
+void StartResponder() {
+  std::lock_guard lk(g_responder_mu);
+  if (g_responder.joinable()) return;
   const int fd = socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0) return;
+  timeval tv{0, 200000};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
   sockaddr_in a{};
   a.sin_family = AF_INET;
   a.sin_port = htons(uint16_t(VdpRealPort() + kQosPortDelta));
@@ -522,29 +564,16 @@ void QosServe() {
     return;
   }
   NetLog("QoS: answering on UDP %u\n", ntohs(a.sin_port));
-  uint8_t buf[64];
-  for (;;) {
-    sockaddr_in from{};
-    socklen_t fl = sizeof from;
-    const ssize_t n = recvfrom(fd, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &fl);
-    if (n >= 4 && !std::memcmp(buf, "XNP?", 4)) {
-      uint8_t out[10] = {'X', 'N', 'P', '!'};
-      OwnEnet(out + 4);
-      sendto(fd, out, sizeof out, 0, reinterpret_cast<sockaddr*>(&from), fl);
-    } else if (n >= 4 && !std::memcmp(buf, "XNQ?", 4)) {
-      std::vector<uint8_t> out = {'X', 'N', 'Q', '!'};
-      {
-        std::lock_guard lk(g_net_mu);
-        out.insert(out.end(), g_qos_data.begin(), g_qos_data.end());
-      }
-      sendto(fd, out.data(), out.size(), 0, reinterpret_cast<sockaddr*>(&from), fl);
-    }
-  }
+  g_responder_stop = false;
+  g_responder = std::thread(QosServe, fd);
 }
 
-void StartResponder() {
-  static std::once_flag started;
-  std::call_once(started, [] { std::thread(QosServe).detach(); });
+void StopResponder() {
+  std::lock_guard lk(g_responder_mu);
+  if (!g_responder.joinable()) return;
+  g_responder_stop = true;
+  g_responder.join();
+  NetLog("QoS: stopped\n");
 }
 
 // Asks one host for its QoS data; true and the data if it answered.
@@ -562,8 +591,11 @@ bool QosAsk(uint32_t ina, uint16_t vdp_port_net, std::vector<uint8_t>* data, uin
     const auto t0 = std::chrono::steady_clock::now();
     sendto(fd, "XNQ?", 4, 0, reinterpret_cast<sockaddr*>(&to), sizeof to);
     uint8_t buf[2048];
-    const ssize_t n = recv(fd, buf, sizeof buf, 0);
-    if (n >= 4 && !std::memcmp(buf, "XNQ!", 4)) {
+    sockaddr_in from{};
+    socklen_t fl = sizeof from;
+    const ssize_t n = recvfrom(fd, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &fl);
+    if (n >= 4 && from.sin_addr.s_addr == to.sin_addr.s_addr && from.sin_port == to.sin_port &&
+        !std::memcmp(buf, "XNQ!", 4)) {
       data->assign(buf + 4, buf + n);
       *rtt_ms = uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now() - t0).count());
@@ -601,6 +633,10 @@ uint32_t ProbeAddresses(const uint32_t* cand, uint16_t vdp_port_net, const uint8
         continue;
       }
       if (got != 10 || std::memcmp(buf, "XNP!", 4) || std::memcmp(buf + 4, enet, 6)) continue;
+      // Only the addresses asked, from the port asked: the id travels in
+      // the XNADDR, so anyone could answer with it.
+      const uint16_t want_port = htons(uint16_t(ntohs(vdp_port_net) + kQosPortDelta));
+      if (from.sin_port != want_port || (from.sin_addr.s_addr != cand[0] && from.sin_addr.s_addr != cand[1])) continue;
       if (from.sin_addr.s_addr == cand[0]) {
         found = cand[0];
         break;
@@ -656,7 +692,7 @@ HLE_NAMED("xlive.dll", "#2", XWSACleanup, 0) { return Ws2(c, "WSACleanup", 0); }
 HLE_NAMED("xlive.dll", "#3", XCreateSocket, 3) {
   const uint32_t af = uint32_t(Arg(c, 0)), type = uint32_t(Arg(c, 1));
   uint32_t proto = uint32_t(Arg(c, 2));
-  const bool vdp = proto == 254;
+  const bool vdp = proto == 254 && NetOn();
   if (vdp) proto = type == 2 ? 17 : 0;  // VDP -> UDP (SOCK_DGRAM)
   const uint64_t s = CallGuest(c, ThunkFor("ws2_32.dll", "socket"), {af, type, proto});
   if (vdp && uint32_t(s) != 0xFFFFFFFFu) {
@@ -705,7 +741,8 @@ HLE_NAMED("xlive.dll", "#20", XSocketRecvFrom, 6) {
   const gaddr from = Arg(c, 4);
   if (uint32_t(r) != 0xFFFFFFFFu && from && IsVdp(uint32_t(Arg(c, 0)))) {
     const GuestSin g(from);  // a peer: its stand-in, from the game's VDP port
-    g.Set(StandInFor(g.ina, g.port), htons(g_vdp_game_port));
+    const uint32_t stand_in = StandInFor(g.ina, g.port);  // none past the cap: from nowhere
+    g.Set(stand_in, stand_in ? htons(g_vdp_game_port) : 0);
   }
   return r;
 }
@@ -716,7 +753,7 @@ HLE_NAMED("xlive.dll", "#24", XSocketSendTo, 6) {
   const GuestSin g(to);
   if (!IsVdp(uint32_t(Arg(c, 0)))) {
     // A search for LAN sessions (a broadcast) also goes to the direct hosts.
-    const bool search = g.ina == htonl(INADDR_BROADCAST) && !DirectHosts().empty();
+    const bool search = NetOn() && g.ina == htonl(INADDR_BROADCAST) && !DirectHosts().empty();
     static const bool no_broadcast = EnvU32("NET_NO_BROADCAST", 0) != 0;
     const uint64_t r = search && no_broadcast ? uint64_t(Arg(c, 2)) : Ws2(c, "sendto", 6);
     if (search) {
@@ -746,8 +783,14 @@ HLE_NAMED("xlive.dll", "#51", XNetStartup, 1) { return 0; }
 HLE_NAMED("xlive.dll", "#52", XNetCleanup, 0) { return 0; }
 HLE_NAMED("xlive.dll", "#57", XNetXnAddrToInAddr, 3) {
   const gaddr xna = Arg(c, 0), out = Arg(c, 2);
+  if (!NetOn()) {
+    if (out) Wr32(out, 0);
+    return 0;
+  }
   if (!xna || !out) return kErrorInvalidParameter;
-  Wr32(out, StandInFor(ReachableAddr(xna), XnAddrPort(xna)));
+  const uint32_t stand_in = StandInFor(ReachableAddr(xna), XnAddrPort(xna));
+  if (!stand_in) return kErrorFunctionFailed;
+  Wr32(out, stand_in);
   return 0;
 }
 HLE_NAMED("xlive.dll", "#58", XNetServerToInAddr, 3) {
@@ -758,6 +801,7 @@ HLE_NAMED("xlive.dll", "#63", XNetUnregisterInAddr, 1) { return 0; }
 HLE_NAMED("xlive.dll", "#66", XNetGetConnectStatus, 1) { return 0; }  // XNET_CONNECT_STATUS_IDLE
 // XNetQosListen(pxnkid, pb, cb, dwBitsPerSec, dwFlags).
 HLE_NAMED("xlive.dll", "#69", XNetQosListen, 5) {
+  if (!NetOn()) return 0;
   const gaddr pb = Arg(c, 1);
   const uint32_t cb = uint32_t(Arg(c, 2)), flags = uint32_t(Arg(c, 4));
   if ((flags & 4) && pb && cb) {  // XNET_QOS_LISTEN_SET_DATA
@@ -766,6 +810,7 @@ HLE_NAMED("xlive.dll", "#69", XNetQosListen, 5) {
     g_qos_data.assign(b, b + cb);
   }
   if (flags & 1) StartResponder();  // XNET_QOS_LISTEN_ENABLE
+  if (flags & 2) StopResponder();   // XNET_QOS_LISTEN_DISABLE
   return 0;
 }
 // XNetQosLookup(cxna, apxna, apxnkid, apxnkey, cina, aina, adwServiceId,
@@ -776,37 +821,52 @@ HLE_NAMED("xlive.dll", "#69", XNetQosListen, 5) {
 //   DWORD dwUpBitsPerSec, dwDnBitsPerSec; } (24 bytes). The block and the
 // data stay allocated (XNetQosRelease frees nothing): a few bytes a search.
 HLE_NAMED("xlive.dll", "#70", XNetQosLookup, 12) {
+  if (!NetOn()) return kErrorFunctionFailed;
   const uint32_t n = uint32_t(Arg(c, 0));
   const gaddr apxna = Arg(c, 1), ev = Arg(c, 10), pp = Arg(c, 11);
   if (!pp) return kErrorInvalidParameter;
+  // Every host asked at once, so a search waits for the slowest one (about
+  // 2 s when one does not answer), not for the sum of them.
+  struct Result {
+    std::vector<uint8_t> xna, data;
+    uint32_t ina = 0, rtt = 0;
+    uint16_t port = 0;
+    bool answered = false;
+  };
+  std::vector<Result> res(n);
+  for (uint32_t i = 0; i < n; i++)
+    if (const gaddr xna = apxna ? Rd32(apxna + 4 * i) : 0) {
+      const uint8_t* b = static_cast<const uint8_t*>(GPtr(xna));
+      res[i].xna.assign(b, b + 36);
+      res[i].port = XnAddrPort(xna);
+      res[i].ina = ReachableAddr(xna);
+    }
+  std::vector<std::thread> asks;
+  for (Result& r : res)
+    if (!r.xna.empty()) asks.emplace_back([&r] { r.answered = QosAsk(r.ina, r.port, &r.data, &r.rtt); });
+  for (std::thread& t : asks) t.join();
   const gaddr q = HeapAllocProcess(8 + 24 * std::max<uint32_t>(n, 1), true);
   Wr32(q + 0, n);
   Wr32(q + 4, 0);
   for (uint32_t i = 0; i < n; i++) {
     const gaddr info = q + 8 + 24 * i;
-    const gaddr xna = apxna ? Rd32(apxna + 4 * i) : 0;
-    std::vector<uint8_t> data;
-    uint32_t rtt = 0;
+    const Result& r = res[i];
     uint8_t flags = 0x01;  // XNET_XNQOSINFO_COMPLETE
-    if (xna) {
-      const uint32_t ina = ReachableAddr(xna);
-      const uint16_t port = XnAddrPort(xna);
-      if (QosAsk(ina, port, &data, &rtt))  // TARGET_CONTACTED, DATA_RECEIVED
-        flags |= 0x02 | (data.empty() ? 0 : 0x08);
-      NetLog("QoS: %s:%u %s, %zu bytes, %u ms\n", AddrText(ina).c_str(), ntohs(port),
-             (flags & 2) ? "answered" : "did not answer", data.size(), rtt);
-    }
+    if (r.answered) flags |= 0x02 | (r.data.empty() ? 0 : 0x08);  // TARGET_CONTACTED, DATA_RECEIVED
+    if (!r.xna.empty())
+      NetLog("QoS: %s:%u %s, %zu bytes, %u ms\n", AddrText(r.ina).c_str(), ntohs(r.port),
+             r.answered ? "answered" : "did not answer", r.data.size(), r.rtt);
     Wr8(info + 0, flags);
     Wr16(info + 2, 3);
-    Wr16(info + 4, (flags & 2) ? 3 : 0);
-    Wr16(info + 6, uint16_t(data.size()));
-    if (!data.empty()) {
-      const gaddr pb = HeapAllocProcess(uint32_t(data.size()), false);
-      std::memcpy(GPtr(pb), data.data(), data.size());
+    Wr16(info + 4, r.answered ? 3 : 0);
+    Wr16(info + 6, uint16_t(r.data.size()));
+    if (!r.data.empty()) {
+      const gaddr pb = HeapAllocProcess(uint32_t(r.data.size()), false);
+      std::memcpy(GPtr(pb), r.data.data(), r.data.size());
       Wr32(info + 8, pb);
     }
-    Wr16(info + 12, uint16_t(rtt ? rtt : 1));
-    Wr16(info + 14, uint16_t(rtt ? rtt : 1));
+    Wr16(info + 12, uint16_t(r.rtt ? r.rtt : 1));
+    Wr16(info + 14, uint16_t(r.rtt ? r.rtt : 1));
     Wr32(info + 16, 100000000);
     Wr32(info + 20, 100000000);
   }
@@ -816,9 +876,15 @@ HLE_NAMED("xlive.dll", "#70", XNetQosLookup, 12) {
 }
 HLE_NAMED("xlive.dll", "#72", XNetQosRelease, 1) { return 0; }
 HLE_NAMED("xlive.dll", "#73", XNetGetTitleXnAddr, 1) {
+  if (!NetOn()) {
+    if (gaddr p = Arg(c, 0)) {
+      std::memset(GPtr(p), 0, 36);  // XNADDR
+      Wr32(p, 0x0100007F);          // 127.0.0.1
+    }
+    return 4;  // XNET_GET_XNADDR_STATIC
+  }
   if (gaddr p = Arg(c, 0)) WriteOwnXnAddr(p);
-  StartResponder();  // peers probe which of this machine's addresses reaches it
-  return 2 | 4;      // XNET_GET_XNADDR_ETHERNET | XNET_GET_XNADDR_STATIC
+  return 2 | 4;  // XNET_GET_XNADDR_ETHERNET | XNET_GET_XNADDR_STATIC
 }
 HLE_NAMED("xlive.dll", "#75", XNetGetEthernetLinkStatus, 0) {
   return 0x1 | 0x2 | 0x8;  // active, 100 Mbps, full duplex
@@ -1116,7 +1182,7 @@ HLE_NAMED("xlive.dll", "#5263", XUserGetName, 3) {
   const gaddr buf = Arg(c, 1);
   const uint32_t cap = uint32_t(Arg(c, 2));
   if (Arg(c, 0) != 0 || !buf) return kErrorNoSuchUser;
-  CopyOut(buf, cap, PlayerName());
+  CopyOut(buf, cap, NetOn() ? PlayerName() : std::string(kUserName));
   return kErrorSuccess;
 }
 
@@ -1129,10 +1195,10 @@ HLE_NAMED("xlive.dll", "#5267", XUserGetSigninInfo, 3) {
   if (Arg(c, 0) != 0) return kErrorNoSuchUser;  // xuid stays INVALID_XUID (0)
   // The online XUID (for players in a session) is this machine's; the
   // offline one is xliveless's, which save folders are named after.
-  Wr64(info + 0, (Arg(c, 1) & 1) ? OnlineXuid() : kXuid);
+  Wr64(info + 0, NetOn() && (Arg(c, 1) & 1) ? OnlineXuid() : kXuid);
   Wr32(info + 8, 1);   // XUSER_INFO_FLAG_LIVE_ENABLED
   Wr32(info + 12, 1);  // signed in locally
-  PutStr(info + 24, PlayerName());
+  PutStr(info + 24, NetOn() ? PlayerName() : std::string(kUserName));
   return kErrorSuccess;
 }
 
@@ -1287,7 +1353,8 @@ HLE_NAMED("xlive.dll", "#5337", XUserWriteProfileSettings, 4) {
 HLE_NAMED("xlive.dll", "#5300", XSessionCreate, 8) {
   const uint32_t flags = uint32_t(Arg(c, 0));
   const gaddr nonce = Arg(c, 4), info = Arg(c, 5);
-  if (flags & 1) {  // XSESSION_CREATE_HOST: a new session, hosted here
+  if (!NetOn()) {
+  } else if (flags & 1) {  // XSESSION_CREATE_HOST: a new session, hosted here
     if (info) {
       uint8_t* b = static_cast<uint8_t*>(GPtr(info));
       RandomBytes(b, 8);
@@ -1297,7 +1364,9 @@ HLE_NAMED("xlive.dll", "#5300", XSessionCreate, 8) {
     }
     if (nonce) RandomBytes(static_cast<uint8_t*>(GPtr(nonce)), 8);
     NetLog("hosting a session (flags %x)\n", flags);
+    StartResponder();
   } else if (info) {
+    StartResponder();  // the host probes which of this machine's addresses reaches it
     NetLog("joining a session hosted at %s (flags %x)\n", AddrText(Rd32(info + 8)).c_str(), flags);
   }
   if (gaddr p = Arg(c, 7)) Wr32(p, DummyHandle());
@@ -1305,7 +1374,10 @@ HLE_NAMED("xlive.dll", "#5300", XSessionCreate, 8) {
 }
 HLE_NAMED("xlive.dll", "#5318", XSessionStart, 3) { return Finish(Arg(c, 2), kErrorSuccess); }
 HLE_NAMED("xlive.dll", "#5332", XSessionEnd, 2) { return Finish(Arg(c, 1), kErrorSuccess); }
-HLE_NAMED("xlive.dll", "#5330", XSessionDelete, 2) { return Finish(Arg(c, 1), kErrorSuccess); }
+HLE_NAMED("xlive.dll", "#5330", XSessionDelete, 2) {
+  if (NetOn()) StopResponder();
+  return Finish(Arg(c, 1), kErrorSuccess);
+}
 HLE_NAMED("xlive.dll", "#5329", XSessionFlushStats, 2) { return Finish(Arg(c, 1), kErrorSuccess); }
 HLE_NAMED("xlive.dll", "#5317", XSessionWriteStats, 6) { return Finish(Arg(c, 5), kErrorSuccess); }
 HLE_NAMED("xlive.dll", "#5322", XSessionModify, 5) { return Finish(Arg(c, 4), kErrorSuccess); }
