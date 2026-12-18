@@ -25,6 +25,15 @@ shapes the design:
    renderer is a requirement, not an afterthought. Nothing in the lifter
    output or the runtime may assume an x86 host, 4 KiB pages, or
    Linux-only APIs outside a platform layer.
+   One narrow exception to "no assembly, no host FPU state": the stack
+   switch of guest fibers, src/runtime/platform_fiber.S. It is a separate
+   assembly file with a path per host architecture (arm64, x86-64), not
+   inline assembly in C++, which stays forbidden: C++ cannot switch the
+   stack pointer, and ucontext is deprecated on macOS and does nothing on
+   iOS and tvOS. Its x86-64 path saves and loads MXCSR and the x87
+   control word because the SysV ABI makes them callee-saved: it keeps
+   each context's host floating-point environment, and never sets one of
+   its own.
 2. No emulation in the shipping binary: no interpreter, no JIT, no
    runtime x86 decoding, no fallback path. Every guest instruction that
    can execute is lifted to C++ ahead of time. An indirect branch to an
@@ -162,6 +171,8 @@ src/runtime/platform.{h,cpp} holds what POSIX does not cover the same way
 on Linux and macOS; the rest of the runtime has no OS #ifdefs:
 - the guest main thread's stack switch (ucontext, deprecated but working
   on Darwin, where it needs _XOPEN_SOURCE);
+- the resumable stack switch of fibers (platform_fiber.S, hand-written
+  for arm64 and x86-64: see Fibers);
 - decoding a fault's signal context (write bit, pc, caller);
 - leaving a fault with a C++ exception. glibc's unwinder steps through
   the kernel's signal frame, so a guest exception raised while an access
@@ -358,6 +369,79 @@ separate game, client-game and UI modules) have every module lifted:
   at most: one more is a fatal error. TLS callbacks are refused, as in
   the EXE.
   DLL_THREAD_ATTACH/DETACH are not sent (not needed so far).
+
+### Fibers
+CreateFiber(Ex), ConvertThreadToFiber(Ex), SwitchToFiber, DeleteFiber,
+ConvertFiberToThread and IsThreadAFiber, for 32-bit guests
+(hle/kernel32_fiber.cpp; mods that run scripts as coroutines use them).
+Since the host stack mirrors the guest's, a fiber has two stacks: a guest
+one (committed whole, as a thread's: the commit size, or the EXE's
+reserve) and a host one (32 times that, 16-256 MiB, mapped untouched,
+with an inaccessible guard page below), so that a deep guest recursion
+overflows the guest stack first. The ratio was measured once, on one
+game's lifted code (arm64, -O2): host frames against the guest stack
+bytes the same function holds at its deepest call site, where nearly
+all functions were well below 32 times. Other games and compilers may
+differ. The 16 MiB floor is for host code without guest frames (a
+graphics call made on the fiber); a thread's host stack is 256 MiB.
+- SwitchToFiber is called from guest code, so the fiber left is inside
+  that call, and so is the one resumed (or it is new). The switch saves
+  the guest registers the caller keeps (ebx esi edi ebp esp, and ecx edx
+  EFLAGS, since lifted code may pass flags through an import) and the
+  TEB fields that are a fiber's (fs:[0] ExceptionList, fs:[4] StackBase,
+  fs:[8] StackLimit), loads the other fiber's and its FIBER pointer into
+  fs:[0x10], then switches host stacks; the resumed fiber returns from its
+  own SwitchToFiber. GetCurrentFiber and GetFiberData are fs:[0x10] and
+  its first dword, as on Windows; a thread that is not a fiber has 0x1E00
+  there (NT_TIB's Version). A fiber made with FIBER_FLAG_FLOAT_SWITCH
+  has an x87 CW and MXCSR of its own, saved when it is left and loaded
+  when it is resumed (a new one starts with Windows' defaults); other
+  fibers use the thread's as the last fiber left them.
+- The host switch (platform::SwitchFiberContext) pushes the callee-saved
+  registers (arm64 x19-x30 and d8-d15; x86-64 rbx rbp r12-r15, MXCSR and
+  x87 CW), swaps the stack pointer and pops the other side's. It is
+  assembly on every host, Apple's included: swapcontext returns at once
+  on iOS and tvOS and is deprecated on macOS. What has run: the arm64
+  path on macOS (fiber_test), the x86-64 path under Rosetta only. Both
+  paths assemble for Linux (aarch64, x86-64) and the arm64 one for iOS
+  and tvOS, but were never linked or run there. A new fiber's host stack
+  starts in recomp_fiber_start, whose frame has no caller (CFI and frame
+  pointer), so unwinders and backtraces stop at the fiber's first frame.
+- The C++ runtime's per-thread exception state (the exceptions being
+  handled, the uncaught count) is swapped with the fiber: lifted code runs
+  continuations inside catch blocks, and a fiber suspended in one must not
+  have the next fiber end it. So is the import call the watchdog names in a
+  hang report: a fiber running guest code is in none, whichever
+  SwitchToFiber started it.
+- Exceptions on a fiber's host stack unwind as on a thread's: GuestResume
+  and GuestThreadExit to their catchers above, and a guest access
+  violation goes to the fiber's own SEH chain (exception dispatch takes the
+  stack bounds from the TEB, which the switch changes) and, on Darwin,
+  leaves the faulting frame by RedirectToCall as anywhere.
+- Ending a fiber ends its thread, as on Windows: its start routine
+  returning (exit code: its EAX), ExitThread, or DeleteFiber of the running
+  fiber (exit code 1). The thread's own host stack, which goes down to
+  RunGuestThread, belongs to the fiber the thread was converted to: the
+  ending fiber switches to that one, which throws GuestThreadExit from
+  its SwitchToFiber, and the thread unwinds and ends there.
+- DeleteFiber of a suspended fiber frees its FIBER and both stacks without
+  unwinding its host frames, as Windows drops its stack. A fiber that has
+  just ended its thread is still under the thread until its switch away
+  is done: DeleteFiber from another thread then frees its FIBER, and the
+  thread frees the rest once it has left the fiber's host stack. When a
+  thread ends, the host stacks of its suspended fibers go at once (no
+  thread can resume them); their FIBERs and guest stacks stay until
+  DeleteFiber. A host lock held
+  by those frames stays held (a graphics call that called back into guest
+  code that switched away). A fiber runs only on the thread it first ran
+  on (lifted frames keep their thread's Ctx), where Windows lets a fiber
+  move between threads; such a switch is a fatal error naming both.
+- Fiber-local storage stays TLS: a thread's fibers share its FLS slots,
+  as with CRTs from before FLS, and the CRT's per-thread data with them.
+  On Windows each fiber has its own, so a guest catch block (an MSVC CRT
+  keeps the exception being handled there) that switches to another fiber
+  which throws would see that one's; not needed so far.
+- x64 guests: not supported (a fatal error), like their SEH.
 
 ### x87: full 80-bit model
 Games depend on x87 state (some run all their float maths under
@@ -948,8 +1032,9 @@ late-frame rule; on an idle host wake-ups land 15-30 us (Linux) or
 ### HLE surface
 - kernel32: heap/virtual memory in the arena, files with case-insensitive
   path mapping onto the game dir, MapViewOfFile as mmap into the arena,
-  threads (one Ctx + guest stack each), events, mutexes, critical
-  sections, TLS (TEB at a fixed guest VA, fs:[0x2c]), time, locale.
+  threads (one Ctx + guest stack each), fibers (see Fibers), events,
+  mutexes, critical sections, TLS (TEB at a fixed guest VA, fs:[0x2c]),
+  time, locale.
   The user's language is `GameConfig::user_lang_id`, which
   <ID>_LANG_ID=0x0419 overrides (hexadecimal, the 0x prefix required:
   every other numeric switch is decimal, and 1049 must not quietly be

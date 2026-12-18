@@ -253,6 +253,21 @@ set_tests_properties(lifted_dll_tls_callbacks PROPERTIES
 add_test(NAME lifted_dll_tls_slots COMMAND lifted_dll_tls_test ${CMAKE_CURRENT_BINARY_DIR} slots)
 set_tests_properties(lifted_dll_tls_slots PROPERTIES PASS_REGULAR_EXPRESSION
   "FATAL: lifted DLL t64\\.dll has static TLS, but all 64 TLS slots are taken")
+# fiber_test: fibers (hle/kernel32_fiber.cpp, platform_fiber.S): every
+# callee-saved host register across the context switch; guest code in the
+# form of lifted code switching 1000 times between a converted thread and
+# a fiber (registers, guest frames, TEB fields); a guest access violation
+# (continued, and an __except block) and C++ exceptions in a fiber; the
+# watchdog's import call per fiber; DeleteFiber freeing both stacks; a
+# fiber ending its thread; host stack sizes, and those of suspended fibers
+# freed when their thread ends; the x87 CW and MXCSR with and without
+# FIBER_FLAG_FLOAT_SWITCH. Built as lifted code is. Run on arm64 macOS;
+# the x86-64 switch was checked under Rosetta only.
+add_executable(fiber_test fiber_test.cpp fiber_test_regs.S)
+target_link_libraries(fiber_test PRIVATE recomp_runtime)
+target_compile_options(fiber_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-O2 -fno-strict-aliasing
+                       -fnon-call-exceptions ${RECOMP_FAULT_FRAME_FLAGS}>)
+add_test(NAME fibers COMMAND fiber_test ${CMAKE_CURRENT_BINARY_DIR})
 # buffer_contents_test: versions of Direct3D buffer contents
 # (runtime/hle/buffer_contents.h: locks, unlocks, rewritten buffers);
 # portable.

@@ -1029,9 +1029,11 @@ HLE64("kernel32.dll", TlsFree, 1) {
   return 1;
 }
 
-// Fiber-local storage: there are no fibers, so FLS is TLS (the CRT uses it
-// through GetProcAddress when present). FlsAlloc's destructor callback is
-// not run at thread exit.
+// Fiber-local storage is TLS: the fibers of a thread share its slots
+// (kernel32_fiber.cpp), as TLS-only CRTs did before FLS existed. The CRT
+// uses FLS through GetProcAddress when present, for its per-thread data,
+// which the fibers of a thread then share too. FlsAlloc's destructor
+// callback is run neither at thread exit nor by DeleteFiber.
 HLE("kernel32.dll", FlsAlloc, 1) {
   GuestSyncPoint sync;
   std::lock_guard<std::mutex> l(g_tls_mu);

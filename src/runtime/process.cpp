@@ -181,9 +181,12 @@ static void InitTeb(Thread* t) {
     Wr64(teb + 0x58, tls_array);    // ThreadLocalStoragePointer
     Wr64(teb + 0x60, kPebVa64);
   } else {
-    Wr32(teb + 0x00, 0xFFFFFFFF);  // SEH chain: empty
+    Wr32(teb + 0x00, kSehChainEnd);  // SEH chain: empty
     Wr32(teb + 0x04, uint32_t(t->stack_hi));
     Wr32(teb + 0x08, uint32_t(t->stack_lo));
+    // FiberData shares its field with NT_TIB's Version, which a thread that
+    // is not a fiber has there (code tests GetCurrentFiber() against it).
+    Wr32(teb + 0x10, 0x1E00);
     Wr32(teb + 0x18, uint32_t(teb));  // Self
     Wr32(teb + 0x20, kGuestPid);
     Wr32(teb + 0x24, t->tid);
@@ -245,7 +248,7 @@ Thread* CreateGuestThread(uint64_t stack_size) {
   }
   c.thread = t.get();
   x87::Init(c.fpu);
-  x87::SetControlWord(c.fpu, 0x027F);  // Windows default for new threads
+  x87::SetControlWord(c.fpu, kThreadFpuControlWord);
   c.mxcsr = sse::kMxcsrDefault;
 
   Thread* raw_t = t.get();
@@ -296,6 +299,7 @@ static uint32_t RunGuestThread(Thread* t, gaddr entry,
   } catch (const GuestThreadExit& e) {
     r = e.code;
   }
+  hle::FibersThreadFinished();
   OnGuestThreadFinished(t->tid, r);
   return r;
 }

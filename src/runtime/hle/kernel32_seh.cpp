@@ -23,7 +23,6 @@ namespace {
 constexpr uint32_t kExceptionNoncontinuable = 0x1;
 constexpr uint32_t kExceptionUnwinding = 0x2;
 constexpr uint32_t kExceptionExitUnwind = 0x4;
-constexpr uint32_t kEnd = 0xFFFFFFFF;
 
 // EXCEPTION_DISPOSITION
 constexpr uint32_t kContinueExecution = 0, kContinueSearch = 1;
@@ -77,8 +76,10 @@ bool DispatchException(Ctx& c, uint32_t code, uint32_t flags, uint32_t nparams,
   RECOMP_TRACE("  exception %08X at %08X (params %u: %08X %08X), walking SEH chain\n",
             code, eip, nparams, nparams > 0 ? params[0] : 0,
             nparams > 1 ? params[1] : 0);
-  for (uint32_t reg = Rd32(teb); reg != kEnd && reg; reg = Rd32(reg)) {
-    if (reg < CurrentThread()->stack_lo || reg >= CurrentThread()->stack_hi)
+  // The stack the thread runs on now, as Windows takes it from the TEB:
+  // StackLimit (fs:[8]) to StackBase (fs:[4]), which a fiber switch changes.
+  for (uint32_t reg = Rd32(teb); reg != kSehChainEnd && reg; reg = Rd32(reg)) {
+    if (reg < Rd32(teb + 0x08) || reg >= Rd32(teb + 0x04))
       FatalF("corrupt SEH chain: record %08X outside the stack", reg);
     uint32_t handler = Rd32(reg + 4);
     uint32_t disp = CallGuest(c, handler, {rec, reg, ctx, 0});
@@ -149,7 +150,7 @@ HLE("kernel32.dll", RtlUnwind, 4) {
   FillContext(ctx, c, Rd32(saved_esp), saved_esp + 4 + 16);
   Wr32(rec + 4, Rd32(rec + 4) | kExceptionUnwinding |
                     (target ? 0 : kExceptionExitUnwind));
-  for (uint32_t reg = Rd32(teb); reg != kEnd && reg && reg != target;
+  for (uint32_t reg = Rd32(teb); reg != kSehChainEnd && reg && reg != target;
        reg = Rd32(teb)) {
     uint32_t handler = Rd32(reg + 4);
     CallGuest(c, handler, {rec, reg, ctx, 0});
@@ -212,10 +213,11 @@ bool RaiseAccessViolation(Ctx& c, bool write, uint32_t addr) {
   // over 4 KiB go through _chkstk, which is a call (and spills). Nested
   // faults (a filter faulting) each step down by this gap again.
   constexpr uint32_t kGap = 0x8000;
-  Thread* t = CurrentThread();
-  if (c.esp < t->stack_lo + kGap + 0x4000)
+  // The current stack's bounds from the TEB (a fiber's, on a fiber).
+  const uint32_t stack_lo = Rd32(c.fs_base + 0x08), stack_hi = Rd32(c.fs_base + 0x04);
+  if (c.esp < stack_lo + kGap + 0x4000)
     FatalF("guest stack exhausted delivering an access violation at %08X "
-           "(esp %08X, stack %08X-%08X)", addr, c.esp, uint32_t(t->stack_lo), uint32_t(t->stack_hi));
+           "(esp %08X, stack %08X-%08X)", addr, c.esp, stack_lo, stack_hi);
   c.esp -= kGap;
   uint32_t params[2] = {write ? 1u : 0u, addr};
   bool cont = DispatchException(c, 0xC0000005, 0, 2, params, 0);

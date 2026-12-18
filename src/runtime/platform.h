@@ -10,7 +10,10 @@
 #include <cfenv>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <ctime>
+
+#include "runtime/platform_fiber.h"
 
 namespace recomp::platform {
 
@@ -115,6 +118,55 @@ bool SetThreadRealTime(uint64_t period_ns, uint64_t computation_ns, uint64_t con
 // when it does (the process main thread must stay the UI thread, but the
 // guest needs a bigger stack than the OS gives it).
 void RunOnStack(void* stack, size_t size, void (*fn)());
+
+// ---- fibers: resumable switches between host stacks (platform_fiber.S;
+// hand-written for arm64 and x86-64 on every host, Apple's included,
+// where the ucontext routines are deprecated and swapcontext returns at
+// once on iOS and tvOS). A suspended context is a stack pointer; the
+// callee-saved registers of the host ABI are stored on that stack, as
+// platform_fiber.h lays them out (arm64: x19-x30, d8-d15; x86-64: rbx,
+// rbp, r12-r15, MXCSR, x87 CW).
+//
+// Inline here, so that only code using fibers needs platform_fiber.S (some
+// targets build platform.cpp on its own).
+extern "C" void recomp_fiber_switch(void** from, void* to);
+extern "C" void recomp_fiber_start();
+
+// A context on [stack, stack + size) that, the first time it is switched
+// to, calls entry(arg) as the outermost frame of that stack (no caller for
+// unwinders or backtraces). entry must never return: it ends by switching
+// away for good.
+inline void* MakeFiberContext(void* stack, size_t size, void (*entry)(void*), void* arg) {
+  // The register frame recomp_fiber_switch pops, below a 16-byte aligned
+  // top: it returns into recomp_fiber_start, which calls entry(arg) with
+  // the stack aligned as the ABI wants at a call.
+  const uintptr_t top = (reinterpret_cast<uintptr_t>(stack) + size) & ~uintptr_t(15);
+  static_assert(RECOMP_FIBER_FRAME % 16 == 0);
+  auto* f = reinterpret_cast<uint8_t*>(top - RECOMP_FIBER_FRAME);
+  auto slot = [f](size_t off, uint64_t v) { std::memcpy(f + off, &v, sizeof v); };
+  std::memset(f, 0, RECOMP_FIBER_FRAME);  // the frame pointer 0 ends the frame chain
+#if defined(__aarch64__)
+  slot(RECOMP_FIBER_X19, reinterpret_cast<uint64_t>(entry));
+  slot(RECOMP_FIBER_X20, reinterpret_cast<uint64_t>(arg));
+  slot(RECOMP_FIBER_X30, reinterpret_cast<uint64_t>(&recomp_fiber_start));
+#else
+  // After the switch's `ret` (the return address is the frame's last slot)
+  // rsp is 16-byte aligned, as it must be at recomp_fiber_start's call.
+  static_assert(RECOMP_FIBER_RET + 8 == RECOMP_FIBER_FRAME);
+  constexpr uint32_t kMxcsrDefault = 0x1F80;
+  constexpr uint16_t kHostFpuCwDefault = 0x037F;  // 64-bit precision, nearest, all masked
+  std::memcpy(f + RECOMP_FIBER_MXCSR, &kMxcsrDefault, 4);
+  std::memcpy(f + RECOMP_FIBER_FPUCW, &kHostFpuCwDefault, 2);
+  slot(RECOMP_FIBER_R12, reinterpret_cast<uint64_t>(arg));
+  slot(RECOMP_FIBER_RBX, reinterpret_cast<uint64_t>(entry));
+  slot(RECOMP_FIBER_RET, reinterpret_cast<uint64_t>(&recomp_fiber_start));
+#endif
+  return f;
+}
+
+// Suspends the calling context into *from and resumes `to`; returns when
+// some context switches back to *from.
+inline void SwitchFiberContext(void** from, void* to) { recomp_fiber_switch(from, to); }
 
 // ---- faults (SIGSEGV/SIGBUS handlers; `uc` is the handler's ucontext)
 struct FaultContext {
