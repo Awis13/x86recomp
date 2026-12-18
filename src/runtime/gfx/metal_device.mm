@@ -51,6 +51,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cfloat>
 #include <cmath>
@@ -1360,6 +1361,7 @@ class MetalDevice final : public Device {
       current_depth_ = 0;
       BindTarget();
     }
+    if (pass_.depth_id == did) pass_.wd = nullptr;
     Keep(it->second.tex);
     depths_.erase(it);
   }
@@ -2443,7 +2445,11 @@ class MetalDevice final : public Device {
           return CaptureFailed(hash, c.error_stage, c.error_log.c_str());
       }
       ShaderId sid = next_id_++;
-      shaders_[sid] = sh;
+      Shader& stored = shaders_[sid] = sh;
+      if (sid < kClearVs) {
+        if (shader_at_.size() <= sid) shader_at_.resize(size_t(sid) + 1);
+        shader_at_[sid] = &stored;
+      }
       sid_by_hash_[sh.hash] = sid;
       if (shared) {
         const Shader& t = shaders_.at(twin);
@@ -2843,6 +2849,7 @@ class MetalDevice final : public Device {
     if (!it->second.fn && waiters_.Remove(it->second.hash, sid)) shader_jobs_.Remove(it->second.hash);
     auto h = sid_by_hash_.find(it->second.hash);
     if (h != sid_by_hash_.end() && h->second == sid) sid_by_hash_.erase(h);
+    if (sid < shader_at_.size()) shader_at_[sid] = nullptr;
     shaders_.erase(it);
     bound_.pipe_set = false;
     {
@@ -2895,10 +2902,11 @@ class MetalDevice final : public Device {
 
   void RecordDraw(const ShaderDraw& d) {
     EnsureTarget();
-    auto vit = shaders_.find(d.vs), pit = shaders_.find(d.ps);
-    if (vit == shaders_.end() || pit == shaders_.end()) return;
-    const Shader& vs = vit->second;
-    const Shader& ps = pit->second;
+    Shader* vsp = FindShader(d.vs);
+    Shader* psp = FindShader(d.ps);
+    if (!vsp || !psp) return;
+    const Shader& vs = *vsp;
+    const Shader& ps = *psp;
     // The device's own lighting of the local lights (MlAt): the G-buffer
     // noted; before the first volume, lit; the volumes left out with Only.
     if (ps.light_volume_on) {
@@ -2938,7 +2946,7 @@ class MetalDevice final : public Device {
     // The lit scene's guides at the lighting, its denoise before the
     // post-processing reads it (compute work, as the traces).
     if (dn_on_ && (ps.denoise_guides || ps.denoise_input)) DenoiseAt(d, ps);
-    ShaderId ps_id = (ps.varyings & ~vs.varyings) ? PixelShaderFor(d.ps, pit->second, vs.varyings) : d.ps;
+    ShaderId ps_id = (ps.varyings & ~vs.varyings) ? PixelShaderFor(d.ps, *psp, vs.varyings) : d.ps;
     // Whether the draw needs the pass's depth buffer attached (BareDraw): it
     // tests or writes depth or stencil, or its pixel shader may have ray
     // queries. One that does not goes into a pass opened without the
@@ -2950,7 +2958,7 @@ class MetalDevice final : public Device {
     // Compiled when first drawn (EnsureShader); of the pixel shader, only
     // the variant drawn (whose compile settles whether it has the ray
     // queries).
-    const Shader& drawn_ps = ps_id == d.ps ? ps : shaders_.at(ps_id);
+    const Shader& drawn_ps = ps_id == d.ps ? ps : *FindShader(ps_id);
     if (!vs.fn) EnsureShader(d.vs);
     if (!drawn_ps.fn) EnsureShader(ps_id);
     // One tracing its reflections itself (the shader drawn has the ray
@@ -3117,7 +3125,7 @@ class MetalDevice final : public Device {
     }
     if (shadow_masker_) RtNoteWrites(dk.write, pk.mask[0] || pk.mask[1] || pk.mask[2] || pk.mask[3], false);
     if (in_place) {
-      DrawInPlace(d, vs, type, n, count);
+      DrawInPlace(d, vs, ps, type, n, count);
       if (cap.vs) RtCaptureTimed(cap, true, d.base_vertex, timed);
       AfterDraw();
       return;
@@ -3283,7 +3291,7 @@ class MetalDevice final : public Device {
     st.clip_mask[0] = int32_t(rs_[152] & 0x3F);
     if (st.clip_mask[0]) std::memcpy(st.clip, clip_planes_, sizeof st.clip);
     for (uint32_t r = 0; r < vs.samplers && r < 4; r++)
-      if (const Tex* t = FindTex(d.textures[16 + r]); t && t->depth && ReversedDepth(t->tex.pixelFormat))
+      if (const Tex* t = FindTex(d.textures[16 + r]); t && t->reversed_depth)
         st.clip_mask[2] |= int32_t(1u << r);
     st.clip_mask[1] = pass_.reversed ? 1 : 0;
     st.depth[2] = clip_bias_;
@@ -3294,9 +3302,8 @@ class MetalDevice final : public Device {
     }
     WProjection p;
     if (!PerspectiveOf(d.vs_float + wvp_reg_, &p)) return;
-    auto dit = depths_.find(pass_.depth_id);
-    if (dit == depths_.end()) return;
-    WDepth& wd = dit->second.wd;
+    if (!pass_.wd) return;
+    WDepth& wd = *pass_.wd;
     // The first after a clear: the game's planes, where it knows them.
     WProjection exact;
     float n, f;
@@ -6395,6 +6402,7 @@ void main() {
     bool alpha_whole = false;
     bool scaled = false;  // made at another size than w x h (ScaledSize)
     bool scene = false;   // one of the scene's buffers (the back buffer's size or a fraction)
+    bool reversed_depth = false;  // depth && ReversedDepth(tex.pixelFormat), cached at creation
     // Ray-traced shadows (RtNoteWrites): its contents' number, the camera
     // of the last main-view draw over its whole viewport into it.
     uint64_t rt_epoch = 0, rt_camera = 0;
@@ -6422,8 +6430,14 @@ void main() {
   }
   void AddTex(TextureId tid, const Tex& t) {
     Tex& e = textures_[tid] = t;
+    e.reversed_depth = e.depth && e.tex && ReversedDepth(e.tex.pixelFormat);
     if (tex_at_.size() <= tid) tex_at_.resize(size_t(tid) + 1);
     tex_at_[tid] = &e;
+  }
+  Shader* FindShader(ShaderId sid) {
+    if (sid < shader_at_.size()) return shader_at_[sid];
+    auto it = shaders_.find(sid);
+    return it != shaders_.end() ? &it->second : nullptr;
   }
   struct Shader {
     id<MTLFunction> fn = nil;
@@ -6616,6 +6630,7 @@ void main() {
     bool proxy = false;  // depth drawn as its full-size copy (DepthProxy)
     bool reversed = false;  // depth stored as 1 - d (ReversedDepth)
     DepthId depth_id = 0;
+    WDepth* wd = nullptr;  // &depths_[depth_id].wd, cached by BindTarget()
     bool Same(const Pass& o) const {
       for (int i = 0; i < 4; i++)
         if (color[i] != o.color[i] || level[i] != o.level[i]) return false;
@@ -6628,8 +6643,18 @@ void main() {
     uint8_t* cpu;
   };
   // A command buffer's per-draw memory: chunks used in turn.
+  // Each chunk caches its length and contents pointer once so Alloc() makes
+  // zero Objective-C message sends on the hot path.
   struct Arena {
-    std::vector<id<MTLBuffer>> chunks;
+    struct Chunk {
+      id<MTLBuffer> buf = nil;
+      uint8_t* cpu = nullptr;
+      size_t len = 0;
+      static Chunk Of(id<MTLBuffer> b) {
+        return {b, b ? static_cast<uint8_t*>(b.contents) : nullptr, b ? size_t(b.length) : 0};
+      }
+    };
+    std::vector<Chunk> chunks;
     size_t chunk = 0, used = 0;
   };
   struct Read {
@@ -6670,9 +6695,8 @@ void main() {
   // DrawShader's second half when its vertices are in shared memory: byte
   // offsets from the shared buffer's start, base vertex and indices given
   // to Metal (indices in shared memory read in place too).
-  void DrawInPlace(const ShaderDraw& d, const Shader& vs, MTLPrimitiveType type, uint32_t n,
-                   uint32_t count) {
-    const Shader& ps = shaders_.find(d.ps)->second;
+  void DrawInPlace(const ShaderDraw& d, const Shader& vs, const Shader& ps, MTLPrimitiveType type,
+                   uint32_t n, uint32_t count) {
     VsState st{};
     for (size_t i = 0; i < vs.inputs; i++) {
       VertexInput in = i < d.input_count ? d.inputs[i] : VertexInput{};
@@ -6771,7 +6795,7 @@ void main() {
       for (int k = 0; b && k < 16; k++) u[64 + k] = b[k] ? 1 : 0;
       return u;
     };
-    Uniform(0, d.vs_float, vs.float_regs * 16, d.vs_float_version);
+    UploadUniform(0, d.vs_float, vs.float_regs * 16, d.vs_float_version);
     // Int and bool registers: rebuilt only when they changed.
     if (!d.vs_ib_version || d.vs_ib_version != ib_version_[0] || d.vs_int != ib_src_[0]) {
       ib_[0] = ints(d.vs_int, d.vs_bool);
@@ -6779,16 +6803,18 @@ void main() {
       ib_src_[0] = d.vs_int;
       ib_serial_[0]++;
     }
-    Uniform(1, ib_[0].data(), sizeof ib_[0], ib_serial_[0]);
-    Uniform(2, &st, sizeof st);
-    Uniform(3, d.ps_float, ps.float_regs * 16, d.ps_float_version);
+    UploadUniform(1, ib_[0].data(), sizeof ib_[0], ib_serial_[0]);
+    UploadUniform(2, &st, sizeof st);
+    BindUniformRange(true, 0);
+
+    UploadUniform(3, d.ps_float, ps.float_regs * 16, d.ps_float_version);
     if (!d.ps_ib_version || d.ps_ib_version != ib_version_[1] || d.ps_int != ib_src_[1]) {
       ib_[1] = ints(d.ps_int, d.ps_bool);
       ib_version_[1] = d.ps_ib_version;
       ib_src_[1] = d.ps_int;
       ib_serial_[1]++;
     }
-    Uniform(4, ib_[1].data(), sizeof ib_[1], ib_serial_[1]);
+    UploadUniform(4, ib_[1].data(), sizeof ib_[1], ib_serial_[1]);
     PsState pst{};
     pst.alpha[0] = rs_[15] ? int32_t(rs_[25]) : 8;
     pst.alpha[1] = int32_t(rs_[24] & 0xFF);
@@ -6799,54 +6825,129 @@ void main() {
     const int mask_reg = RtShadowSampler(ps.shadow_claimed, ps.shadow.mask_sampler, rt_mask_ != nil);
     const int refl_reg = RtShadowSampler(ps.reflection_claimed, ps.reflection.output_sampler, rt_refl_ != nil);
     const int ao_reg = ps.ray_occlusion && rt_ao_ ? int(ps.occlusion.occlusion_sampler) : -1;
-    for (uint32_t r = 0; r < ps.samplers; r++)
-      if (const Tex* t = FindTex(d.textures[r]); int(r) != mask_reg && int(r) != refl_reg && int(r) != ao_reg && t &&
-                                                 t->depth && ReversedDepth(t->tex.pixelFormat))
-        pst.alpha[2] |= int32_t(1u << r);
     const float lod_bias = jitter_draw_ && upscaler_ == Upscaler::Taa ? kTaaLodBias : 0.0f;
-    for (uint32_t r = 0; r < 16 && d.sampler_states; r++) pst.bias[r] = AsFloat(d.sampler_states[r][8]) + lod_bias;
-    pst.vscale[0] = 1.0f / pass_.sx;
-    pst.vscale[1] = 1.0f / pass_.sy;
-    Uniform(5, &pst, sizeof pst);
 
-    // Samplers: pixel 0-15, then vertex 0-3.
-    for (uint32_t r = 0; r < 20; r++) {
-      const bool vertex = r >= 16;
-      const Shader& sh = vertex ? vs : ps;
-      const uint32_t reg = vertex ? r - 16 : r;
-      if (reg >= sh.samplers) continue;
-      if (!vertex && (int(reg) == mask_reg || int(reg) == refl_reg || int(reg) == ao_reg)) {
-        // The mask, the reflections: at the pixel drawn (their size the
-        // depth's, whose texels the draw's coordinates fall on), nearest;
-        // the occlusion (half the size) linear.
+    // Pixel samplers (0..ps.samplers): resolve texture + sampler + reversed-depth
+    // bit + LOD bias in a single pass, then batch changed textures/samplers.
+    const uint32_t ps_samplers = std::min<uint32_t>(ps.samplers, 16);
+    __unsafe_unretained id<MTLTexture> ptex[16];
+    __unsafe_unretained id<MTLSamplerState> psmp[16];
+    uint32_t ptex_dirty = 0, psmp_dirty = 0;
+    for (uint32_t reg = 0; reg < ps_samplers; reg++) {
+      if (d.sampler_states) pst.bias[reg] = AsFloat(d.sampler_states[reg][8]) + lod_bias;
+      __unsafe_unretained id<MTLTexture> tex;
+      __unsafe_unretained id<MTLSamplerState> smp;
+      if (int(reg) == mask_reg || int(reg) == refl_reg || int(reg) == ao_reg) {
         SamplerKey k{};
         k.mip = 0xFF;
         k.u = k.v = k.w = uint8_t(MTLSamplerAddressModeClampToEdge);
         k.aniso = 1;
         if (int(reg) == ao_reg) k.min = k.mag = 1;
-        TextureAndSampler(false, reg,
-                          int(reg) == mask_reg ? rt_mask_
-                          : int(reg) == ao_reg ? rt_ao_
-                                               : rt_refl_,
-                          Sampler(k));
-        continue;
+        tex = int(reg) == mask_reg ? rt_mask_ : int(reg) == ao_reg ? rt_ao_ : rt_refl_;
+        smp = Sampler(k);
+      } else {
+        const hlsl::ParamType want = ps.sampler_type[reg];
+        tex = want == hlsl::ParamType::SamplerCube ? dummy_cube_
+              : want == hlsl::ParamType::Sampler3D ? dummy_3d_
+                                                   : dummy_2d_;
+        Tex* t = FindTex(d.textures[reg]);
+        bool reversed = false;
+        if (t) {
+          if (t->reversed_depth) pst.alpha[2] |= int32_t(1u << reg);
+          if (t->cube == (want == hlsl::ParamType::SamplerCube) && want != hlsl::ParamType::Sampler3D) {
+            tex = t->tex;
+            t->used = serial_;
+            reversed = t->reversed_depth;
+          }
+        }
+        const uint32_t* row = d.sampler_states ? d.sampler_states[reg] : nullptr;
+        const uint64_t version = d.sampler_versions ? d.sampler_versions[reg] : 0;
+        SlotSampler& cached = slot_sampler_[reg];
+        if (!version || cached.version != version || cached.row != row)
+          cached = {row, version, Sampler(D3D9Sampler(row))};
+        const bool nearest = pass_.scaled && Attached(tex);
+        if (nearest || reversed) {
+          SamplerKey k = D3D9Sampler(row);
+          if (nearest) k.min = k.mag = uint8_t(MTLSamplerMinMagFilterNearest);
+          if (reversed) k.border = ReversedDepthBorder(k.border);
+          smp = Sampler(k);
+        } else {
+          smp = cached.smp;
+        }
       }
-      const hlsl::ParamType want = sh.sampler_type[reg];
-      // Unretained: textures and samplers outlive the draw (their tables
-      // hold them; command buffers retain what they use).
+      ptex[reg] = tex;
+      psmp[reg] = smp;
+      void* tp = (__bridge void*)tex;
+      void* sp = (__bridge void*)smp;
+      if (bound_.ftex[reg] != tp) {
+        bound_.ftex[reg] = tp;
+        ptex_dirty |= 1u << reg;
+      }
+      if (bound_.fsmp[reg] != sp) {
+        bound_.fsmp[reg] = sp;
+        psmp_dirty |= 1u << reg;
+      }
+    }
+    if (ptex_dirty) {
+      const uint32_t lo = uint32_t(std::countr_zero(ptex_dirty));
+      const uint32_t hi = 31u - uint32_t(std::countl_zero(ptex_dirty));
+      const uint32_t cnt = hi - lo + 1;
+      if (cnt == 1) {
+        __unsafe_unretained id<MTLTexture> t = ptex[lo];
+        Rec([this, t, lo] { [enc_ setFragmentTexture:t atIndex:lo]; });
+      } else {
+        struct TexSpan {
+          __unsafe_unretained id<MTLTexture> t[16];
+          uint32_t lo, cnt;
+        } span;
+        span.lo = lo;
+        span.cnt = cnt;
+        for (uint32_t i = 0; i < cnt; i++) span.t[i] = ptex[lo + i];
+        Rec([this, span] { [enc_ setFragmentTextures:span.t withRange:NSMakeRange(span.lo, span.cnt)]; });
+      }
+    }
+    if (psmp_dirty) {
+      const uint32_t lo = uint32_t(std::countr_zero(psmp_dirty));
+      const uint32_t hi = 31u - uint32_t(std::countl_zero(psmp_dirty));
+      const uint32_t cnt = hi - lo + 1;
+      if (cnt == 1) {
+        __unsafe_unretained id<MTLSamplerState> s = psmp[lo];
+        Rec([this, s, lo] { [enc_ setFragmentSamplerState:s atIndex:lo]; });
+      } else {
+        struct SmpSpan {
+          __unsafe_unretained id<MTLSamplerState> s[16];
+          uint32_t lo, cnt;
+        } span;
+        span.lo = lo;
+        span.cnt = cnt;
+        for (uint32_t i = 0; i < cnt; i++) span.s[i] = psmp[lo + i];
+        Rec([this, span] { [enc_ setFragmentSamplerStates:span.s withRange:NSMakeRange(span.lo, span.cnt)]; });
+      }
+    }
+    if (d.sampler_states && lod_bias != 0.0f) {
+      for (uint32_t reg = ps_samplers; reg < 16; reg++)
+        pst.bias[reg] = AsFloat(d.sampler_states[reg][8]) + lod_bias;
+    }
+    pst.vscale[0] = 1.0f / pass_.sx;
+    pst.vscale[1] = 1.0f / pass_.sy;
+    UploadUniform(5, &pst, sizeof pst);
+    BindUniformRange(false, 3);
+
+    // Vertex samplers (0..vs.samplers, max 4).
+    const uint32_t vs_samplers = std::min<uint32_t>(vs.samplers, 4);
+    for (uint32_t reg = 0; reg < vs_samplers; reg++) {
+      const uint32_t r = 16 + reg;
+      const hlsl::ParamType want = vs.sampler_type[reg];
       __unsafe_unretained id<MTLTexture> tex = want == hlsl::ParamType::SamplerCube ? dummy_cube_
                            : want == hlsl::ParamType::Sampler3D ? dummy_3d_
                                                                 : dummy_2d_;
       Tex* t = FindTex(d.textures[r]);
-      bool reversed = false;  // a reversed depth texture: its border colour mirrored
-      if (t && t->cube == (want == hlsl::ParamType::SamplerCube) &&
-          want != hlsl::ParamType::Sampler3D) {
+      bool reversed = false;
+      if (t && t->cube == (want == hlsl::ParamType::SamplerCube) && want != hlsl::ParamType::Sampler3D) {
         tex = t->tex;
         t->used = serial_;
-        reversed = t->depth && ReversedDepth(tex.pixelFormat);
+        reversed = t->reversed_depth;
       }
-      // The sampler made from the row last time, while the row's change
-      // counter has not moved.
       const uint32_t* row = d.sampler_states ? d.sampler_states[r] : nullptr;
       const uint64_t version = d.sampler_versions ? d.sampler_versions[r] : 0;
       SlotSampler& cached = slot_sampler_[r];
@@ -6855,20 +6956,12 @@ void main() {
       const bool nearest = pass_.scaled && Attached(tex);
       if (nearest || reversed) {
         SamplerKey k = D3D9Sampler(row);
-        // A target the pass draws to, read at the pixel being drawn (the
-        // game's lighting reads its accumulation and depth so): at the
-        // internal resolution the game's coordinates fall off the texel
-        // centres, and linear filtering then reads the neighbours, which
-        // across a GPU tile's edge another tile may be writing (NaN rows
-        // and columns on a 32-pixel grid). Nearest, as at full size.
         if (nearest) k.min = k.mag = uint8_t(MTLSamplerMinMagFilterNearest);
-        // Read as 1 - rgb (R_DEPTH_TEX): the border's black and white
-        // swapped, so it reads as D3D9's.
         if (reversed) k.border = ReversedDepthBorder(k.border);
-        TextureAndSampler(vertex, reg, tex, Sampler(k));
+        TextureAndSampler(true, reg, tex, Sampler(k));
         continue;
       }
-      TextureAndSampler(vertex, reg, tex, cached.smp);
+      TextureAndSampler(true, reg, tex, cached.smp);
     }
     if (rt_fwd_bind_) BindForward();
   }
@@ -6944,12 +7037,47 @@ void main() {
   // they need by value, Metal objects unretained: their owners keep them,
   // and an owner letting one go while recorded work may still use it hands
   // it to Keep, which holds it until that batch has run.
+  // Uninitialized bump byte buffer for recorded closures (avoids
+  // std::vector<uint8_t>::resize zero-filling every closure before placement-new).
+  struct ByteBuf {
+    uint8_t* ptr = nullptr;
+    size_t sz = 0, cap = 0;
+    ByteBuf() = default;
+    ~ByteBuf() { std::free(ptr); }
+    ByteBuf(const ByteBuf&) = delete;
+    ByteBuf& operator=(const ByteBuf&) = delete;
+    ByteBuf(ByteBuf&& o) noexcept : ptr(o.ptr), sz(o.sz), cap(o.cap) {
+      o.ptr = nullptr;
+      o.sz = o.cap = 0;
+    }
+    ByteBuf& operator=(ByteBuf&& o) noexcept {
+      if (this != &o) {
+        std::free(ptr);
+        ptr = o.ptr;
+        sz = o.sz;
+        cap = o.cap;
+        o.ptr = nullptr;
+        o.sz = o.cap = 0;
+      }
+      return *this;
+    }
+    void reserve(size_t n) {
+      if (n <= cap) return;
+      size_t ncap = cap ? cap : 65536;
+      while (ncap < n) ncap *= 2;
+      ptr = static_cast<uint8_t*>(std::realloc(ptr, ncap));
+      cap = ncap;
+    }
+    void clear() { sz = 0; }
+    uint8_t* data() { return ptr; }
+    size_t size() const { return sz; }
+  };
   struct Op {
     void (*run)(void*);
     uint32_t at;
   };
   struct Batch {
-    std::vector<uint8_t> bytes;
+    ByteBuf bytes;
     std::vector<Op> ops;
     std::vector<id> keep;
   };
@@ -6965,12 +7093,14 @@ void main() {
       return;
     }
     static_assert(alignof(F) <= 16);
-    const size_t at = (rec_.bytes.size() + alignof(F) - 1) & ~(alignof(F) - 1);
-    rec_.bytes.resize(at + sizeof(F));
-    new (rec_.bytes.data() + at) F(f);
+    const size_t at = (rec_.bytes.sz + alignof(F) - 1) & ~(alignof(F) - 1);
+    const size_t end = at + sizeof(F);
+    if (end > rec_.bytes.cap) [[unlikely]] rec_.bytes.reserve(end);
+    rec_.bytes.sz = end;
+    new (rec_.bytes.ptr + at) F(f);
     rec_.ops.push_back({[](void* p) { (*static_cast<F*>(p))(); }, uint32_t(at)});
     // A long frame is handed over in parts, so encoding overlaps it.
-    if (rec_.ops.size() >= 2048) Flush();
+    if (rec_.ops.size() >= 4096) [[unlikely]] Flush();
   }
 
   void Keep(id o) {
@@ -7073,7 +7203,7 @@ void main() {
     for (const auto& [id, d] : depths_)
       if (d.tex) depth += d.tex.allocatedSize;
     for (const Arena& a : arenas_)
-      for (id<MTLBuffer> b : a.chunks) draw += b.length;
+      for (const Arena::Chunk& c : a.chunks) draw += c.len;
     char buf[224];
     std::snprintf(buf, sizeof buf, "textures %llu MB (%zu), targets %llu MB, depth %llu MB, draw data %llu MB",
                   (unsigned long long)(tex >> 20), textures_.size(), (unsigned long long)(rt >> 20),
@@ -7172,7 +7302,7 @@ void main() {
     // texture uploads: hundreds of MB, several times that with DXT decoded)
     // does not keep it. Two standard chunks stay; bigger ones go.
     Arena& arena = arenas_[slot_];
-    std::erase_if(arena.chunks, [](id<MTLBuffer> b) { return b.length > kChunk; });
+    std::erase_if(arena.chunks, [](const Arena::Chunk& c) { return c.len > kChunk; });
     if (arena.chunks.size() > kKeptChunks) arena.chunks.resize(kKeptChunks);
     arena.chunk = arena.used = 0;
     serial_++;
@@ -7257,8 +7387,8 @@ void main() {
     const Arena& a = arenas_[slot_];
     size_t used = a.used, capacity = 0;
     for (size_t i = 0; i < a.chunks.size(); i++) {
-      capacity += a.chunks[i].length;
-      if (i < a.chunk) used += a.chunks[i].length;
+      capacity += a.chunks[i].len;
+      if (i < a.chunk) used += a.chunks[i].len;
     }
     if (used * 4 > capacity * 3) {
       bool none;
@@ -7416,17 +7546,30 @@ void main() {
   // `bytes` of this frame's arena, aligned to `align` (a power of two).
   // Without `fatal`, a failed allocation returns a null slice.
   Slice Alloc(size_t bytes, size_t align, bool fatal = true) {
-    EnsureFrame();
+    if (!frame_open_) [[unlikely]] EnsureFrame();
+    Arena& a = arenas_[slot_];
+    if (a.chunk < a.chunks.size()) [[likely]] {
+      const Arena::Chunk& c = a.chunks[a.chunk];
+      const size_t off = (a.used + align - 1) & ~(align - 1);
+      if (off + bytes <= c.len) [[likely]] {
+        a.used = off + bytes;
+        return {c.buf, off, c.cpu + off};
+      }
+    }
+    return AllocSlow(bytes, align, fatal);
+  }
+
+  Slice AllocSlow(size_t bytes, size_t align, bool fatal) {
     Arena& a = arenas_[slot_];
     for (;;) {
       if (a.chunk < a.chunks.size()) {
-        id<MTLBuffer> b = a.chunks[a.chunk];
+        Arena::Chunk& c = a.chunks[a.chunk];
         size_t off = (a.used + align - 1) & ~(align - 1);
-        if (off + bytes <= b.length) {
+        if (off + bytes <= c.len) {
           a.used = off + bytes;
-          return {b, off, static_cast<uint8_t*>(b.contents) + off};
+          return {c.buf, off, c.cpu + off};
         }
-        if (a.used == 0 && bytes > b.length) {  // too small for this one: replace it
+        if (a.used == 0 && bytes > c.len) {  // too small for this one: replace it
           if (perf_) {
             pc_.arena_buffers++;
             pc_.arena_bytes += std::max(bytes, kChunk);
@@ -7438,8 +7581,8 @@ void main() {
             if (fatal) FatalF("gfx: cannot allocate %zu bytes for draw data", bytes);
             return {nil, 0, nullptr};
           }
-          Keep(a.chunks[a.chunk]);
-          a.chunks[a.chunk] = big;
+          Keep(c.buf);
+          c = Arena::Chunk::Of(big);
           continue;
         }
         a.chunk++;
@@ -7448,7 +7591,7 @@ void main() {
       }
       if (id<MTLBuffer> ready = bytes <= kChunk ? TakeSpareChunk() : nil) {
         if (perf_) pc_.arena_ahead++;
-        a.chunks.push_back(ready);
+        a.chunks.push_back(Arena::Chunk::Of(ready));
         continue;
       }
       if (perf_) {
@@ -7462,7 +7605,7 @@ void main() {
         if (fatal) FatalF("gfx: cannot allocate %zu bytes for draw data", bytes);
         return {nil, 0, nullptr};
       }
-      a.chunks.push_back(fresh);
+      a.chunks.push_back(Arena::Chunk::Of(fresh));
     }
   }
 
@@ -7534,6 +7677,7 @@ void main() {
     if (dit != depths_.end()) {
       p.depth = dit->second.tex;
       p.depth_id = current_depth_;
+      p.wd = &dit->second.wd;
       p.depth_fmt = p.depth.pixelFormat;
       p.reversed = ReversedDepth(p.depth_fmt);
       p.stencil = dit->second.stencil;
@@ -8615,7 +8759,7 @@ void main() {
   // memory, as the arena's write-combined memory is slow to read). At least
   // 16 bytes. The shadow copy is only of the buffer this cache holds, so an
   // upload that does not write it invalidates it.
-  void Uniform(int slot, const void* data, uint32_t len, uint64_t version = 0) {
+  void UploadUniform(int slot, const void* data, uint32_t len, uint64_t version = 0) {
     static const uint8_t kZero[16] = {};
     if (!data || !len) {
       data = kZero;
@@ -8643,10 +8787,53 @@ void main() {
       last.shadow_valid = shadowed;
       if (shadowed) std::memcpy(last.shadow, data, len);
     }
-    if (slot < 3)
-      VertexBuffer(slot, last.buf, last.off);
-    else
-      FragmentBuffer(slot - 3, last.buf, last.off);
+  }
+
+  // Binds uniform buffer slots [base, base + 3) in a single Rec() op when one
+  // or more slots changed, cutting per-draw encoder closure overhead.
+  void BindUniformRange(bool vertex, int base) {
+    void** bbuf = vertex ? bound_.vbuf : bound_.fbuf;
+    size_t* boff = vertex ? bound_.voff : bound_.foff;
+    uint8_t mode[3] = {};  // 0: unchanged, 1: offset only, 2: full buffer+offset
+    uint8_t dirty = 0;
+    __unsafe_unretained id<MTLBuffer> bufs[3];
+    size_t offs[3];
+    for (int i = 0; i < 3; i++) {
+      const LastUniform& u = last_uniform_[base + i];
+      void* p = (__bridge void*)u.buf;
+      bufs[i] = u.buf;
+      offs[i] = u.off;
+      if (bbuf[i] == p) {
+        if (boff[i] != u.off) {
+          mode[i] = 1;
+          boff[i] = u.off;
+          dirty |= uint8_t(1u << i);
+        }
+      } else {
+        mode[i] = 2;
+        bbuf[i] = p;
+        boff[i] = u.off;
+        dirty |= uint8_t(1u << i);
+      }
+    }
+    if (!dirty) return;
+    struct UBatch {
+      __unsafe_unretained id<MTLBuffer> buf[3];
+      size_t off[3];
+      uint8_t mode[3];
+      bool vertex;
+    } batch{{bufs[0], bufs[1], bufs[2]}, {offs[0], offs[1], offs[2]}, {mode[0], mode[1], mode[2]}, vertex};
+    Rec([this, batch] {
+      for (NSUInteger i = 0; i < 3; i++) {
+        if (batch.mode[i] == 1) {
+          if (batch.vertex) [enc_ setVertexBufferOffset:batch.off[i] atIndex:i];
+          else [enc_ setFragmentBufferOffset:batch.off[i] atIndex:i];
+        } else if (batch.mode[i] == 2) {
+          if (batch.vertex) [enc_ setVertexBuffer:batch.buf[i] offset:batch.off[i] atIndex:i];
+          else [enc_ setFragmentBuffer:batch.buf[i] offset:batch.off[i] atIndex:i];
+        }
+      }
+    });
   }
 
   void TextureAndSampler(bool vertex, uint32_t reg, __unsafe_unretained id<MTLTexture> t,
@@ -8655,14 +8842,27 @@ void main() {
     void* sp = (__bridge void*)s;
     void*& bt = vertex ? bound_.vtex[reg] : bound_.ftex[reg];
     void*& bs = vertex ? bound_.vsmp[reg] : bound_.fsmp[reg];
-    if (bt != tp) {
+    const bool dt = bt != tp, ds = bs != sp;
+    if (!dt && !ds) return;
+    if (dt && ds) {
+      Rec([this, vertex, t, s, reg] {
+        if (vertex) {
+          [enc_ setVertexTexture:t atIndex:reg];
+          [enc_ setVertexSamplerState:s atIndex:reg];
+        } else {
+          [enc_ setFragmentTexture:t atIndex:reg];
+          [enc_ setFragmentSamplerState:s atIndex:reg];
+        }
+      });
+      bt = tp;
+      bs = sp;
+    } else if (dt) {
       Rec([this, vertex, t, reg] {
         if (vertex) [enc_ setVertexTexture:t atIndex:reg];
         else [enc_ setFragmentTexture:t atIndex:reg];
       });
       bt = tp;
-    }
-    if (bs != sp) {
+    } else {
       Rec([this, vertex, s, reg] {
         if (vertex) [enc_ setVertexSamplerState:s atIndex:reg];
         else [enc_ setFragmentSamplerState:s atIndex:reg];
@@ -8734,9 +8934,10 @@ void main() {
       const int w = c.right - c.left, h = c.bottom - c.top;
       const auto* s = static_cast<const uint8_t*>(src);
       // The ray-traced scene's alpha (RtShadersOf): a texture whose every
-      // texel passes a draw's alpha test is traced as opaque.
-      if (!t.rt) {
-        t.alpha_lo = std::min(t.alpha_lo, MinAlpha(s, pitch, fmt, w, h));
+      // texel passes a draw's alpha test is traced as opaque. Skipped when
+      // ray tracing is off, for opaque formats, or once alpha_lo is already 0.
+      if (rt_ && !t.rt && !t.opaque) {
+        if (t.alpha_lo > 0) t.alpha_lo = std::min(t.alpha_lo, MinAlpha(s, pitch, fmt, w, h));
         if (level == 0 && slice == 0 && c.left == 0 && c.top == 0 && w == std::max(1, t.w) && h == std::max(1, t.h))
           t.alpha_whole = true;
       }
@@ -10155,6 +10356,7 @@ void main() {
   std::vector<TextureId> free_tex_ids_;
   std::unordered_map<DepthId, Depth> depths_;
   std::unordered_map<ShaderId, Shader> shaders_;
+  std::vector<Shader*> shader_at_;  // flat O(1) lookup for sid < kClearVs
   uint32_t next_id_ = 1;
   TextureId current_color_ = 0;
   int current_level_ = 0;
