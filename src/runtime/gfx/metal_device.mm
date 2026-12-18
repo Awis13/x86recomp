@@ -8734,9 +8734,10 @@ void main() {
       const int w = c.right - c.left, h = c.bottom - c.top;
       const auto* s = static_cast<const uint8_t*>(src);
       // The ray-traced scene's alpha (RtShadersOf): a texture whose every
-      // texel passes a draw's alpha test is traced as opaque.
-      if (!t.rt) {
-        t.alpha_lo = std::min(t.alpha_lo, MinAlpha(s, pitch, fmt, w, h));
+      // texel passes a draw's alpha test is traced as opaque. Skipped when
+      // ray tracing is off, for opaque formats, or once alpha_lo is already 0.
+      if (rt_ && !t.rt && !t.opaque) {
+        if (t.alpha_lo > 0) t.alpha_lo = std::min(t.alpha_lo, MinAlpha(s, pitch, fmt, w, h));
         if (level == 0 && slice == 0 && c.left == 0 && c.top == 0 && w == std::max(1, t.w) && h == std::max(1, t.h))
           t.alpha_whole = true;
       }
