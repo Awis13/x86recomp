@@ -237,6 +237,22 @@ set_tests_properties(locale_port_invalid PROPERTIES
 add_executable(file_paths_test file_paths_test.cpp)
 target_link_libraries(file_paths_test PRIVATE recomp_runtime)
 add_test(NAME file_paths COMMAND file_paths_test)
+# lifted_dll_tls_test: static TLS of 32-bit lifted DLLs (process.cpp,
+# MapModule and InitTeb): the index written to AddressOfIndex, a block per
+# thread copied from the template, threads created later and a remapped
+# DLL; a DLL with TLS callbacks and a DLL past the TLS array's slots are
+# refused. Its DLLs (tests/pe_image_builder.h) are written into the build
+# tree; portable.
+add_executable(lifted_dll_tls_test lifted_dll_tls_test.cpp)
+target_link_libraries(lifted_dll_tls_test PRIVATE recomp_runtime)
+add_test(NAME lifted_dll_tls COMMAND lifted_dll_tls_test ${CMAKE_CURRENT_BINARY_DIR})
+add_test(NAME lifted_dll_tls_callbacks
+         COMMAND lifted_dll_tls_test ${CMAKE_CURRENT_BINARY_DIR} callbacks)
+set_tests_properties(lifted_dll_tls_callbacks PROPERTIES
+                     PASS_REGULAR_EXPRESSION "FATAL: a\\.dll has TLS callbacks")
+add_test(NAME lifted_dll_tls_slots COMMAND lifted_dll_tls_test ${CMAKE_CURRENT_BINARY_DIR} slots)
+set_tests_properties(lifted_dll_tls_slots PROPERTIES PASS_REGULAR_EXPRESSION
+  "FATAL: lifted DLL t64\\.dll has static TLS, but all 64 TLS slots are taken")
 # buffer_contents_test: versions of Direct3D buffer contents
 # (runtime/hle/buffer_contents.h: locks, unlocks, rewritten buffers);
 # portable.

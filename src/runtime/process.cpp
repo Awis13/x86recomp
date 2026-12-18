@@ -47,6 +47,8 @@ gaddr g_next_teb = 0;  // the next TEB is below it (kTebTop, kTebTop64)
 // generous; the memory is only touched as needed.
 constexpr size_t kHostStack = 256u << 20;
 
+// Slots of a thread's static TLS array (fs:[0x2C], gs:[0x58]): the EXE's
+// (0) and one per lifted DLL with static TLS (MapModule).
 constexpr uint32_t kTlsArraySlots = 64;
 
 }  // namespace
@@ -196,8 +198,8 @@ static void InitTeb(Thread* t) {
     WrPtr(tls_array + ptr * uint32_t(index), b);
   };
   if (p.img.has_tls) block(p.img, 0);
-  // Lifted DLLs with static TLS (x64 guests, as on Vista and later): every
-  // thread has their blocks, loaded or not, since all are mapped at start.
+  // Lifted DLLs with static TLS: every thread has their blocks, loaded or
+  // not, since all are mapped at start.
   for (const Module& m : p.modules)
     if (m.tls_index >= 0) block(m.img, m.tls_index);
 }
@@ -399,17 +401,18 @@ static void MapModuleWith(Module& m, const ImportBinder& bind) {
   std::string err;
   if (!m.img.Load(m.host_path, p.mem, &err, m.base, bind))
     FatalF("lifted DLL %s: %s", m.name.c_str(), err.c_str());
-  // Windows XP did not set up static TLS for LoadLibrary'd DLLs either,
-  // so 32-bit DLLs of that era have none. x64 ones get a slot of their own
-  // after the EXE's (slot 0), kept across remaps.
+  // Static TLS (__declspec(thread)): Vista and later set it up for
+  // LoadLibrary'd DLLs as well, 32-bit and x64 alike (XP did not, so DLLs
+  // of that era have none). Each such DLL gets a slot of its own after the
+  // EXE's (slot 0), kept across remaps; InitTeb gives every thread a block.
   if (m.img.has_tls) {
-    if (!p.x64)
-      FatalF("lifted DLL %s has static TLS (__declspec(thread)): not supported",
-             m.name.c_str());
     CheckNoTlsCallbacks(m.img, m.name);
     if (m.tls_index < 0) {
       int next = 1;
       for (const Module& o : p.modules) next = std::max(next, o.tls_index + 1);
+      if (next >= int(kTlsArraySlots))
+        FatalF("lifted DLL %s has static TLS, but all %u TLS slots are taken (slot 0 is the "
+               "EXE's)", m.name.c_str(), kTlsArraySlots);
       m.tls_index = next;
     }
     Wr32(m.img.tls.index_va, uint32_t(m.tls_index));
