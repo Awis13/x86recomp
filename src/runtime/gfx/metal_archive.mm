@@ -249,29 +249,70 @@ void PipelineArchive::Load() {
     }
 
     const uint64_t t0 = NowNs();
+    struct LoadedShard {
+      int n = 0;
+      std::string path;
+      id<MTLBinaryArchive> archive = nil;
+      std::string err;
+      uint64_t bytes = 0;
+      std::vector<uint64_t> keys;
+    };
+    std::vector<LoadedShard> shards_out;
+    shards_out.reserve(mine.size());
+    for (const auto& [n, path] : mine) shards_out.push_back({n, path, nil, {}, 0, {}});
+    if (!shards_out.empty()) {
+      id<MTLDevice> dev = dev_;
+      LoadedShard* out_ptr = shards_out.data();
+      auto load_one = ^(size_t i) {
+        @autoreleasepool {
+          LoadedShard& s = out_ptr[i];
+          MTLBinaryArchiveDescriptor* d = [MTLBinaryArchiveDescriptor new];
+          d.url = Url(s.path);
+          NSError* e = nil;
+          id<MTLBinaryArchive> a = [dev newBinaryArchiveWithDescriptor:d error:&e];
+          if (!a) {
+            s.err = Text(e);
+            return;
+          }
+          s.archive = a;
+          s.bytes = FileSize(s.path);
+          if (FILE* f = std::fopen(KeysPath(s.path).c_str(), "rb")) {
+            if (std::fseek(f, 0, SEEK_END) == 0) {
+              const long sz = std::ftell(f);
+              if (sz >= 8 && std::fseek(f, 0, SEEK_SET) == 0) {
+                const size_t count = size_t(sz) / 8;
+                s.keys.resize(count);
+                const size_t got = std::fread(s.keys.data(), 8, count, f);
+                s.keys.resize(got);
+              }
+            }
+            std::fclose(f);
+          }
+        }
+      };
+      if (shards_out.size() > 1)
+        dispatch_apply(shards_out.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), load_one);
+      else
+        load_one(0);
+    }
     NSMutableArray<id<MTLBinaryArchive>>* loaded = [NSMutableArray array];
     std::vector<int> numbers;
+    size_t total_keys = 0;
+    for (const LoadedShard& s : shards_out) total_keys += s.keys.size();
     std::unordered_map<uint64_t, int> listed;
+    listed.reserve(total_keys);
     uint64_t bytes = 0;
-    for (const auto& [n, path] : mine) {
-      MTLBinaryArchiveDescriptor* d = [MTLBinaryArchiveDescriptor new];
-      d.url = Url(path);
-      NSError* e = nil;
-      id<MTLBinaryArchive> a = [dev_ newBinaryArchiveWithDescriptor:d error:&e];
-      if (!a) {
-        std::fprintf(stderr, "gfx: pipeline archive: %s does not load (%s)%s\n", path.c_str(), Text(e),
+    for (const LoadedShard& s : shards_out) {
+      if (!s.archive) {
+        std::fprintf(stderr, "gfx: pipeline archive: %s does not load (%s)%s\n", s.path.c_str(), s.err.c_str(),
                      writer ? ": removed" : "");
-        if (writer) Remove(n);
+        if (writer) Remove(s.n);
         continue;
       }
-      [loaded addObject:a];
-      numbers.push_back(n);
-      bytes += FileSize(path);
-      if (FILE* f = std::fopen(KeysPath(path).c_str(), "rb")) {
-        uint64_t k;
-        while (std::fread(&k, 8, 1, f) == 1) listed.emplace(k, n);
-        std::fclose(f);
-      }
+      [loaded addObject:s.archive];
+      numbers.push_back(s.n);
+      bytes += s.bytes;
+      for (uint64_t k : s.keys) listed.emplace(k, s.n);
     }
     if (loaded.count)
       std::fprintf(stderr, "gfx: pipeline archive: %zu shards (%.1f MB, %zu pipelines) loaded in %.0f ms\n",
