@@ -253,6 +253,29 @@ set_tests_properties(lifted_dll_tls_callbacks PROPERTIES
 add_test(NAME lifted_dll_tls_slots COMMAND lifted_dll_tls_test ${CMAKE_CURRENT_BINARY_DIR} slots)
 set_tests_properties(lifted_dll_tls_slots PROPERTIES PASS_REGULAR_EXPRESSION
   "FATAL: lifted DLL t64\\.dll has static TLS, but all 64 TLS slots are taken")
+# lifted_dll_load_test: lifted DLLs given at startup (GameConfig::
+# lifted_dlls, process.cpp and kernel32.cpp), through RunProcess with a
+# fake EXE and DLLs: files checked by SHA-256 and left out when they
+# differ, auto-loading in list order before the entry point (dependencies
+# first, a failing DllMain detached and reported), <ID>_LOAD_MODS=0, a
+# fixed list as games give it, imports between lifted DLLs, a mod with
+# the file name of another, one with TLS callbacks and one no static TLS
+# slot is left for (left out, with the log lines players read), refusals
+# at startup. Its files are written into the build tree; portable.
+add_executable(lifted_dll_load_test lifted_dll_load_test.cpp)
+target_link_libraries(lifted_dll_load_test PRIVATE recomp_runtime)
+foreach(_mode auto off fixed tls_full exe_needs twice bad_sha256 fixed_callbacks)
+  add_test(NAME lifted_dll_load_${_mode}
+           COMMAND lifted_dll_load_test ${CMAKE_CURRENT_BINARY_DIR} ${_mode})
+endforeach()
+set_tests_properties(lifted_dll_load_exe_needs PROPERTIES PASS_REGULAR_EXPRESSION
+  "FATAL: import d\\.dll!Thing: d\\.dll was not loaded: the file differs from the one this game was built with")
+set_tests_properties(lifted_dll_load_twice PROPERTIES PASS_REGULAR_EXPRESSION
+  "FATAL: GameConfig::lifted_dlls: b\\.dll is listed twice")
+set_tests_properties(lifted_dll_load_bad_sha256 PROPERTIES PASS_REGULAR_EXPRESSION
+  "FATAL: GameConfig::lifted_dlls: c\\.dll: sha256 \"c0ffee\" is not 64 hex digits")
+set_tests_properties(lifted_dll_load_fixed_callbacks PROPERTIES PASS_REGULAR_EXPRESSION
+  "FATAL: cb\\.dll has TLS callbacks: not supported")
 # fiber_test: fibers (hle/kernel32_fiber.cpp, platform_fiber.S): every
 # callee-saved host register across the context switch; guest code in the
 # form of lifted code switching 1000 times between a converted thread and

@@ -134,6 +134,11 @@ gaddr ImportThunk(const std::string& dll, const std::string& name);
 // guest thread before the EXE's entry point, as the Windows loader does.
 void AttachExeImports(Ctx& c);
 
+// Loads the lifted DLLs listed with auto_load (GameConfig::LiftedDll), in
+// list order, through LoadLibrary, right after AttachExeImports; one log
+// line each. <ID>_LOAD_MODS=0: none.
+void LoadAutoLoadDlls(Ctx& c);
+
 // "KERNEL32.dll", "C:\x\Foo" -> "kernel32.dll", "foo.dll".
 std::string NormaliseDll(std::string dll);
 

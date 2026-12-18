@@ -128,6 +128,7 @@ add_library(recomp_runtime SHARED
   src/runtime/platform.cpp
   src/runtime/platform_fiber.S
   src/runtime/process.cpp
+  src/runtime/sha256.cpp
   src/runtime/watchdog.cpp
   src/runtime/guest_alloc.cpp
   src/runtime/lazy_mem.cpp

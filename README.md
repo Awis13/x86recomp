@@ -78,7 +78,8 @@ recomp_lift --exe game.exe --symbols symbols --out generated \
 
 DLLs the game loads itself are lifted in the same run (`--module
 game.dll --symbols dir [--manifest file]`, repeated) and listed in
-`GameConfig::lifted_dlls`.
+`GameConfig::lifted_dlls`, as are mods a port lifts with the game and
+loads for the user (`auto_load`, checked by SHA-256).
 
 ## Requirements
 

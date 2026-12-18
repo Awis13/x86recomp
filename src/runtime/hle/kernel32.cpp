@@ -231,8 +231,11 @@ void ReleaseLifted(Ctx& c, Module& m);
 // initialising) those not loaded yet, then runs m's DllMain(PROCESS_ATTACH):
 // as the Windows loader orders it, a module's static dependencies are
 // initialised before it, and they stay loaded while it is. Caller holds
-// the loader lock and has counted m's reference.
-bool AttachLifted(Ctx& c, Module& m) {
+// the loader lock and has counted m's reference. On failure, *why says
+// which DllMain returned FALSE; a DLL whose DllMain did gets
+// DllMain(PROCESS_DETACH) at once, as on Windows, and is unloaded (maps
+// afresh on its next load), and so are the dependencies it took.
+bool AttachLifted(Ctx& c, Module& m, std::string* why) {
   std::vector<Module*> taken;
   auto undo = [&] {
     for (Module* d : taken)
@@ -244,8 +247,9 @@ bool AttachLifted(Ctx& c, Module& m) {
       continue;
     }
     if (d->stale) MapModule(*d);
-    if (!AttachLifted(c, *d)) {
-      WarnF("%s: DllMain of its dependency %s failed\n", m.name.c_str(), d->name.c_str());
+    std::string dep_why;
+    if (!AttachLifted(c, *d, &dep_why)) {
+      *why = "it needs " + d->guest_name + ", which did not load: " + dep_why;
       d->refs = 0;
       undo();
       return false;
@@ -253,6 +257,8 @@ bool AttachLifted(Ctx& c, Module& m) {
     taken.push_back(d);
   }
   if (!CallDllMain(c, m, kDllProcessAttach)) {
+    *why = "its DllMain returned FALSE";
+    CallDllMain(c, m, kDllProcessDetach);
     undo();
     return false;
   }
@@ -350,7 +356,7 @@ HLE64("kernel32.dll", GetModuleFileNameW, 3) {
       SetLastError(kErrorModNotFound);
       return 0;
     }
-    path = GuestGameDir() + "\\" + Game().lifted_dlls[size_t(m - g_proc->modules.data())].name;
+    path = GuestGameDir() + "\\" + m->guest_name;
   } else {
     path = GuestExePath();
   }
@@ -372,8 +378,7 @@ HLE64("kernel32.dll", GetModuleFileNameA, 3) {
       SetLastError(kErrorModNotFound);
       return 0;
     }
-    path = GuestGameDir() + "\\" +
-           Game().lifted_dlls[size_t(m - g_proc->modules.data())].name;
+    path = GuestGameDir() + "\\" + m->guest_name;
   }
   if (!size) return 0;
   std::string s = path.substr(0, size - 1);
@@ -381,23 +386,36 @@ HLE64("kernel32.dll", GetModuleFileNameA, 3) {
   return uint32_t(s.size());
 }
 
+// LoadLibrary of lifted DLL m: its handle, or 0 with *why. Takes the
+// loader lock.
+gaddr LoadLifted(Ctx& c, Module& m, std::string* why) {
+  std::lock_guard<std::recursive_mutex> l(g_loader_mu);
+  if (m.refs++) return m.img.image_base;
+  if (m.stale) MapModule(m);
+  if (!AttachLifted(c, m, why)) {
+    m.refs = 0;
+    return 0;
+  }
+  return m.img.image_base;
+}
+
 // LoadLibrary(Ex)A/W: lifted DLLs, and the HLE modules.
 gaddr LoadModule(Ctx& c, const char* api, const std::string& n) {
   if (Module* m = LiftedDll(n)) {
-    std::lock_guard<std::recursive_mutex> l(g_loader_mu);
-    if (m->refs++) return m->img.image_base;
-    if (m->stale) MapModule(*m);
-    if (!AttachLifted(c, *m)) {
-      WarnF("%s(%s): DllMain failed\n", api, n.c_str());
-      m->refs = 0;
+    std::string why;
+    const gaddr h = LoadLifted(c, *m, &why);
+    if (!h) {
+      WarnF("%s(%s): %s\n", api, n.c_str(), why.c_str());
       SetLastError(kErrorDllInitFailed);
-      return 0;
     }
-    return m->img.image_base;
+    return h;
   }
   gaddr h = ModuleHandle(n);
   if (!h) {
-    WarnF("%s(%s): not provided\n", api, n.c_str());
+    if (const std::string why = WhyNotMapped(n); !why.empty())
+      WarnF("%s(%s): not loaded at startup: %s\n", api, n.c_str(), why.c_str());
+    else
+      WarnF("%s(%s): not provided\n", api, n.c_str());
     SetLastError(kErrorModNotFound);
   }
   return h;
@@ -1243,7 +1261,27 @@ void AttachExeImports(Ctx& c) {
     Module* d = LiftedDll(imp.dll);
     if (!d || d->refs) continue;
     d->refs = 1;
-    if (!AttachLifted(c, *d)) FatalF("%s: DllMain failed at startup", d->name.c_str());
+    std::string why;
+    if (!AttachLifted(c, *d, &why)) FatalF("%s at startup: %s", d->name.c_str(), why.c_str());
+  }
+}
+
+void LoadAutoLoadDlls(Ctx& c) {
+  if (std::none_of(g_proc->modules.begin(), g_proc->modules.end(),
+                   [](const Module& m) { return m.auto_load; }))
+    return;
+  if (const char* e = Env("LOAD_MODS"); e && e[0] == '0') {
+    std::fprintf(stderr, "mods: none loaded (%s_LOAD_MODS=0)\n", win32::Upper(Game().id).c_str());
+    return;
+  }
+  for (Module& m : g_proc->modules) {
+    if (!m.auto_load) continue;
+    std::string why;
+    if (const gaddr h = LoadLifted(c, m, &why))
+      std::fprintf(stderr, "mod %s: loaded at %08llX\n", m.guest_name.c_str(),
+                   (unsigned long long)h);
+    else
+      WarnF("mod %s: not loaded: %s\n", m.guest_name.c_str(), why.c_str());
   }
 }
 

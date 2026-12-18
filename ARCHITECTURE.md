@@ -111,7 +111,9 @@ its lifted code with `recomp_add_lifted()`, and fills a
   "Display modes, fullscreen and presentation");
 - `user_lang_id`: the user's language, a Windows LANGID (default 0x0409,
   US English), for games that pick the language of their text from it
-  (see "HLE surface", kernel32).
+  (see "HLE surface", kernel32);
+- `lifted_dlls`, `lifted_dll_dir`: DLLs lifted with the EXE, the game's
+  own or mods loaded for the user (see "Multiple modules").
 
 The game's executable holds its lifted code, its replacements and
 `main()`; the runtime, the x87 model, the HLE modules and the libraries
@@ -352,13 +354,50 @@ separate game, client-game and UI modules) have every module lifted:
   (the DLL's entry point is not in the function table).
 - GameConfig::lifted_dlls lists them. All are mapped at startup (their
   ranges are reserved before the allocator hands out memory); imports
-  are bound to HLE thunks like the EXE's. The dispatcher keeps one dense
-  table per module's .text.
+  are bound to HLE thunks like the EXE's, and an import from another
+  listed DLL (by name or ordinal) to its export. The dispatcher keeps one
+  dense table per module's .text.
+- The list is the game's to give at startup, so a port can generate it
+  at build time: one that lifts the user's mods with the game (each
+  prepared at a base of its own, the set differing per user) gives each
+  one's guest path below guest_dir (`name`: GetModuleFileName, and its
+  file name is its module name), its base, the host file mapped for it
+  (`file`: a host path taken as it is, absolute or below
+  `lifted_dll_dir`, an app's prepared mods folder say; empty: `name` in
+  the game directory, found as guest paths are), the SHA-256 of the file
+  the lifter read, and `auto_load`. Lifted code has the module's
+  addresses compiled in, so the file must be that one byte for byte. A
+  DLL of the user's (a checksum or `auto_load` given) is left out, with a
+  warning saying why, when its file is missing or differs (naming both
+  checksums), when it has the file name of one listed before it (two
+  mods' files of the same name in different folders), when it has TLS
+  callbacks, or when it needs a static TLS slot and none is left; so is
+  every listed DLL that imports from one left out, as if not installed
+  (LoadLibrary then answers ERROR_MOD_NOT_FOUND, and its warning repeats
+  why). An EXE import from one, a malformed checksum, and for the game's
+  own DLLs a name listed twice, TLS callbacks or no TLS slot left, are
+  fatal errors. Without a checksum a
+  missing file is fatal, as before. Games with a fixed list give names
+  (and bases) only. The lines are for players: "mod <name>: loaded at
+  <base>", "mod <name>: not loaded: <why>".
+- `auto_load` is the ASI loader's job: right after the EXE's static
+  imports are initialised, before its entry point (where ASI loaders
+  load mods: when the game's own code starts), each such DLL is
+  loaded in list order through the LoadLibrary path (dependencies first,
+  DllMain under the loader lock), with one line each: "loaded at
+  <base>", or a warning saying why not (its DllMain, or that of a DLL it
+  needs, returned FALSE); the game goes on. <ID>_LOAD_MODS=0 loads none
+  (a launcher's switch).
 - LoadLibrary counts references and runs DllMain under a loader lock;
   GetProcAddress returns the real export VA (by name or ordinal),
   GetModuleHandle/GetModuleFileName know the module while it is loaded.
-  After the last FreeLibrary (DllMain detach) the next load maps the file
-  afresh, so the DLL starts from its initial data as after a real unload.
+  A DllMain(PROCESS_ATTACH) that returns FALSE gets DllMain(PROCESS_
+  DETACH) at once and its DLL is unloaded, with the dependencies it took,
+  as Windows documents. After the last FreeLibrary (DllMain detach) the
+  next load maps the file afresh, so the DLL starts from its initial data
+  as after a real unload. ExitProcess ends the process at once: no
+  DllMain sees PROCESS_DETACH at exit (on Windows they would, after every
+  other thread was killed).
 - Static TLS (__declspec(thread)) in a lifted DLL is set up as Vista and
   later do for LoadLibrary'd DLLs, in 32-bit and x64 processes alike:
   each such DLL gets a TLS index after the EXE's, written to its
@@ -366,8 +405,9 @@ separate game, client-game and UI modules) have every module lifted:
   template plus its zero fill), made when the thread is created. A DLL
   mapped afresh keeps its index, and threads that already exist keep
   their blocks as they are. The TLS array has 64 slots, so 63 such DLLs
-  at most: one more is a fatal error. TLS callbacks are refused, as in
-  the EXE.
+  at most: one more is left out if it is the user's, else a fatal error.
+  TLS callbacks are refused, as in the EXE (a user's DLL with them is
+  left out).
   DLL_THREAD_ATTACH/DETACH are not sent (not needed so far).
 
 ### Fibers

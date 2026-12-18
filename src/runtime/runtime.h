@@ -240,14 +240,48 @@ struct GameConfig {
   // English. <ID>_LANG_ID=0x0419 (0x required) overrides.
   uint16_t user_lang_id = 0x0409;
 
-  // DLLs the game loads itself (LoadLibrary) whose code is lifted with
-  // the EXE (recomp_lift --module), e.g. a game logic DLL. They
-  // are read from guest_dir (the host game directory) by file name.
+  // DLLs whose code is lifted with the EXE (recomp_lift --module): DLLs the
+  // game loads itself (LoadLibrary), e.g. a game logic DLL, and DLLs the
+  // port loads into the game for the user (mods, which Windows players
+  // load with an ASI loader), whose list a port that lifts them at build
+  // time generates then. All are mapped at startup; see ARCHITECTURE.md,
+  // "Multiple modules".
   struct LiftedDll {
-    std::string name;   // file name, e.g. "game.dll"
+    // Where the game sees it, below guest_dir, e.g. "game.dll" or
+    // "bin\\game.dll" (GetModuleFileName); its file name is its module
+    // name (LoadLibrary, GetModuleHandle, imports), unique in the list.
+    std::string name;
     uint32_t base = 0;  // the lifter's --base for it; 0 = preferred base
+    // The host file mapped for it. Empty: `name` as the game sees it, in
+    // the game directory (found as guest paths are: case-insensitively,
+    // the per-user overlay first). Otherwise a host path taken as it is
+    // ('/' separators, exact case, no overlay): absolute, or relative to
+    // lifted_dll_dir. It must be the very file the lifter read, byte for
+    // byte (lifted code has its addresses compiled in).
+    std::string file = {};
+    // SHA-256 of that file (64 hex digits), checked at startup. A missing
+    // or different file is then not mapped: it is reported and the DLL is
+    // left out, with every listed DLL that imports from it, as if it were
+    // not installed (an EXE importing from one is a fatal error). Empty:
+    // not checked; a missing file is a fatal error.
+    std::string sha256 = {};
+    // Loaded at startup, in list order, after the DLLs the EXE imports
+    // from are initialised and before the EXE's entry point runs (what an
+    // ASI loader does for mods), through LoadLibrary: the DLLs it imports
+    // from first, then its DllMain. One that fails is unloaded and
+    // reported; the game goes on. <ID>_LOAD_MODS=0 loads none.
+    bool auto_load = false;
+    // A DLL of the user's (a mod: checked or loaded at startup), not a
+    // part of the game: when it cannot be loaded, because of its file,
+    // its name (that of one listed before it), its TLS callbacks or a
+    // static TLS slot it needs when none is left, it is reported and left
+    // out, where for a part of the game that is a fatal error.
+    bool ForUser() const { return !sha256.empty() || auto_load; }
   };
   std::vector<LiftedDll> lifted_dlls;
+  // The host directory relative LiftedDll::file names are below (an app's
+  // resources, say). Empty: the game directory.
+  std::string lifted_dll_dir;
 };
 
 // The running game's configuration (valid once RunProcess has started).
@@ -288,7 +322,9 @@ inline constexpr gaddr kReturnToHost64 = kThunkBase64 + kThunkRegionSize - 0x10;
 // visible and runs its DllMain.
 struct Module {
   std::string name;  // lower case, e.g. "game.dll"
+  std::string guest_name;  // below guest_dir, as listed, e.g. "bin\\game.dll"
   std::string host_path;
+  bool auto_load = false;  // GameConfig::LiftedDll::auto_load
   gaddr base = 0;    // where the lifter put it; 0 = preferred base
   PeImage img;
   int refs = 0;        // LoadLibrary count (under kernel32's loader lock)
@@ -366,6 +402,10 @@ void MapModule(Module& m);
 // IAT value for a static import dll!name of the EXE or a lifted DLL: the
 // export itself when dll is a lifted DLL, otherwise its HLE thunk.
 gaddr BindImport(const std::string& dll, const std::string& name);
+
+// Why the listed lifted DLL `dll` was left out at startup (the reason the
+// log gave), or empty if it was not.
+std::string WhyNotMapped(const std::string& dll);
 
 // Calls guest function `va` with stdcall/cdecl arguments from the host
 // (WndProc, enumeration callbacks, thread start routines). Returns eax.

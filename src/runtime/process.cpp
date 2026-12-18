@@ -17,14 +17,17 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 
 #include "runtime/hle/hle.h"
 #include "runtime/hle/kernel32_state.h"
+#include "runtime/hle/win32.h"
 #include "runtime/lifted.h"
 #include "runtime/log.h"
 #include "runtime/perf.h"
 #include "runtime/platform.h"
 #include "runtime/runtime.h"
+#include "runtime/sha256.h"
 #include "runtime/sse.h"
 #include "runtime/watchdog.h"
 
@@ -294,7 +297,10 @@ static uint32_t RunGuestThread(Thread* t, gaddr entry,
   }
   uint32_t r;
   try {
-    if (process_start) hle::AttachExeImports(t->ctx);
+    if (process_start) {
+      hle::AttachExeImports(t->ctx);
+      hle::LoadAutoLoadDlls(t->ctx);
+    }
     r = uint32_t(param ? CallGuest(t->ctx, entry, {*param}) : CallGuest(t->ctx, entry, {}));
   } catch (const GuestThreadExit& e) {
     r = e.code;
@@ -386,8 +392,20 @@ const PeImage* ImageAt(gaddr va) {
   return nullptr;
 }
 
+// Listed lifted DLLs left out at startup (MapLiftedDlls), by module name:
+// why, as the log said it.
+static std::map<std::string, std::string> g_left_out;
+
+std::string WhyNotMapped(const std::string& dll) {
+  const auto it = g_left_out.find(hle::NormaliseDll(dll));
+  return it == g_left_out.end() ? std::string() : it->second;
+}
+
 gaddr BindImport(const std::string& dll, const std::string& name) {
   const std::string n = hle::NormaliseDll(dll);
+  if (const std::string why = WhyNotMapped(n); !why.empty())
+    FatalF("import %s!%s: %s was not loaded: %s", n.c_str(), name.c_str(), n.c_str(),
+           why.c_str());
   for (const Module& m : g_proc->modules) {
     if (m.name != n) continue;
     const bool by_ordinal = name.size() > 1 && name[0] == '#';
@@ -399,7 +417,10 @@ gaddr BindImport(const std::string& dll, const std::string& name) {
   return hle::ImportThunk(dll, name);
 }
 
-static void MapModuleWith(Module& m, const ImportBinder& bind) {
+// Maps m (MapModule). A DLL with TLS callbacks, or with static TLS when
+// every slot is taken, is a fatal error, unless `why_not` is given: then it
+// is left unmapped, *why_not says why, and false is returned.
+static bool MapModuleWith(Module& m, const ImportBinder& bind, std::string* why_not = nullptr) {
   Process& p = *g_proc;
   if (m.img.image_size) p.mem.Decommit(m.img.image_base, m.img.image_size);
   std::string err;
@@ -409,22 +430,124 @@ static void MapModuleWith(Module& m, const ImportBinder& bind) {
   // LoadLibrary'd DLLs as well, 32-bit and x64 alike (XP did not, so DLLs
   // of that era have none). Each such DLL gets a slot of its own after the
   // EXE's (slot 0), kept across remaps; InitTeb gives every thread a block.
+  const auto fail = [&](const char* why) {
+    p.mem.Decommit(m.img.image_base, m.img.image_size);
+    *why_not = why;
+    return false;
+  };
   if (m.img.has_tls) {
+    if (why_not && m.img.tls.callbacks && RdPtr(m.img.tls.callbacks))
+      return fail("it has TLS callbacks, which are not supported");
     CheckNoTlsCallbacks(m.img, m.name);
     if (m.tls_index < 0) {
       int next = 1;
       for (const Module& o : p.modules) next = std::max(next, o.tls_index + 1);
-      if (next >= int(kTlsArraySlots))
+      if (next >= int(kTlsArraySlots)) {
+        if (why_not) return fail("it has thread-local data, and the slots for it are all taken");
         FatalF("lifted DLL %s has static TLS, but all %u TLS slots are taken (slot 0 is the "
                "EXE's)", m.name.c_str(), kTlsArraySlots);
+      }
       m.tls_index = next;
     }
     Wr32(m.img.tls.index_va, uint32_t(m.tls_index));
   }
   m.stale = false;
+  return true;
 }
 
 void MapModule(Module& m) { MapModuleWith(m, BindImport); }
+
+// The host file of a listed lifted DLL (GameConfig::LiftedDll::file): a
+// host path taken as it is, or with none the guest name through HostPath.
+static std::string LiftedDllFile(const Process& p, const GameConfig::LiftedDll& d) {
+  if (d.file.empty()) return HostPath(GuestGameDir() + "\\" + d.name);
+  if (d.file[0] == '/') return d.file;
+  return (p.game.lifted_dll_dir.empty() ? p.game_dir : p.game.lifted_dll_dir) + "/" + d.file;
+}
+
+// Why the file of d (with a SHA-256 to check) cannot be mapped, or empty.
+static std::string LiftedDllFileProblem(const GameConfig::LiftedDll& d, const std::string& path) {
+  if (d.sha256.size() != 64 ||
+      d.sha256.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+    FatalF("GameConfig::lifted_dlls: %s: sha256 \"%s\" is not 64 hex digits", d.name.c_str(),
+           d.sha256.c_str());
+  const std::string got = Sha256OfFile(path);
+  if (got.empty()) return "its file is missing or cannot be read (" + path + ")";
+  if (got != win32::Lower(d.sha256))
+    return "the file differs from the one this game was built with (SHA-256 of " + path + ": " +
+           got + ", expected " + win32::Lower(d.sha256) + ")";
+  return std::string();
+}
+
+// Maps every listed lifted DLL (GameConfig::lifted_dlls) at startup. The
+// EXE and the lifted DLLs may import from each other statically (an engine
+// split into DLLs, a DLL CRT, a mod built on another). So every lifted
+// DLL's export table is read first, its imports left unbound; then each DLL
+// is mapped again with its imports bound (BindImport), and the EXE after
+// them. A DLL of the user's (LiftedDll::ForUser) whose file fails its
+// SHA-256 check, that has the file name of one listed before it, that has
+// TLS callbacks or that needs a static TLS slot when none is left is not
+// loaded, with a line saying why, and so is every DLL that imports from
+// one not loaded, as if not installed.
+static void MapLiftedDlls(Process& p) {
+  const auto unbound = [](const std::string&, const std::string&) { return gaddr(0); };
+  const auto leave_out = [](const GameConfig::LiftedDll& d, const std::string& why) {
+    WarnF("mod %s: not loaded: %s\n", d.name.c_str(), why.c_str());
+    g_left_out.emplace(hle::NormaliseDll(d.name), why);
+  };
+  for (const auto& d : p.game.lifted_dlls) {
+    const std::string name = hle::NormaliseDll(d.name);
+    const Module* first = nullptr;
+    for (const Module& o : p.modules)
+      if (o.name == name) first = &o;
+    if (first || g_left_out.count(name)) {
+      if (!d.ForUser()) FatalF("GameConfig::lifted_dlls: %s is listed twice", name.c_str());
+      // Not recorded as left out: the name stays the first one's.
+      WarnF("mod %s: not loaded: it has the same file name as %s\n", d.name.c_str(),
+            first ? first->guest_name.c_str() : name.c_str());
+      continue;
+    }
+    const std::string path = LiftedDllFile(p, d);
+    if (!d.sha256.empty()) {
+      if (std::string why = LiftedDllFileProblem(d, path); !why.empty()) {
+        leave_out(d, why);
+        continue;
+      }
+    }
+    Module& m = p.modules.emplace_back();
+    m.name = name;
+    m.guest_name = d.name;
+    m.host_path = path;
+    m.base = d.base;
+    m.auto_load = d.auto_load;
+    std::string why;
+    if (!MapModuleWith(m, unbound, d.ForUser() ? &why : nullptr)) {
+      p.modules.pop_back();
+      leave_out(d, why);
+    }
+  }
+  // Those that import from one left out (each pass leaves out more until
+  // none does).
+  for (bool again = !g_left_out.empty(); again;) {
+    again = false;
+    for (size_t i = 0; i < p.modules.size(); i++) {
+      Module& m = p.modules[i];
+      for (const PeImport& imp : m.img.imports) {
+        const std::string dep = hle::NormaliseDll(imp.dll);
+        if (!g_left_out.count(dep)) continue;
+        const std::string why = "it needs " + dep + ", which was not loaded";
+        WarnF("mod %s: not loaded: %s\n", m.guest_name.c_str(), why.c_str());
+        g_left_out.emplace(m.name, why);
+        p.mem.Decommit(m.img.image_base, m.img.image_size);
+        p.modules.erase(p.modules.begin() + std::ptrdiff_t(i));
+        --i;
+        again = true;
+        break;
+      }
+    }
+  }
+  for (Module& m : p.modules) MapModule(m);
+}
 
 int RunProcess(const GameConfig& game, const std::string& exe_path,
                const std::string& game_dir, const std::string& game_args) {
@@ -466,18 +589,7 @@ int RunProcess(const GameConfig& game, const std::string& exe_path,
   // Its upper half holds the HLE's data exports, which are variables.
   p.mem.Protect(thunks + hle::kDataExportOffset, kThunkRegionSize - hle::kDataExportOffset,
                 Prot::RW);
-  // The EXE and the lifted DLLs may import from each other statically
-  // (an engine split into DLLs, a DLL CRT). So every lifted DLL's export
-  // table is read first, its imports left unbound; then each DLL is mapped
-  // again with its imports bound (BindImport), and the EXE after them.
-  for (const auto& d : game.lifted_dlls) {
-    Module& m = p.modules.emplace_back();
-    m.name = hle::NormaliseDll(d.name);
-    m.host_path = HostPath(GuestGameDir() + "\\" + d.name);
-    m.base = d.base;
-    MapModuleWith(m, [](const std::string&, const std::string&) { return gaddr(0); });
-  }
-  for (Module& m : p.modules) MapModule(m);
+  MapLiftedDlls(p);
   std::string err;
   if (!p.img.Load(exe_path, p.mem, &err, 0, BindImport))
     FatalF("%s", err.c_str());
