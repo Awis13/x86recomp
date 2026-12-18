@@ -238,6 +238,7 @@ HLE("user32.dll", GetKeyState, 1) {
 }
 
 HLE("user32.dll", GetAsyncKeyState, 1) {
+  PumpHostEventsIfStale();
   uint8_t vk = uint8_t(Arg(c, 0));
   uint32_t r = (g_key_down[vk] ? 0x8000u : 0) |
                (g_key_pressed_since[vk].exchange(0) ? 1u : 0);
@@ -246,6 +247,7 @@ HLE("user32.dll", GetAsyncKeyState, 1) {
 
 // 256 key states: bit 7 = down, bit 0 = toggled.
 HLE("user32.dll", GetKeyboardState, 1) {
+  PumpHostEventsIfStale();
   const gaddr out = Arg(c, 0);
   for (int vk = 0; vk < 256; vk++)
     Wr8(out + vk, uint8_t((g_key_down[vk] ? 0x80 : 0) | (g_key_toggled[vk] ? 1 : 0)));

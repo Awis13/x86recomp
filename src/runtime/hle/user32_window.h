@@ -39,6 +39,10 @@ void EnsureSdlVideo();
 // Pumps SDL events into the guest message queues. Main thread only;
 // called from PeekMessage/GetMessage and long waits.
 void PumpHostEvents();
+// Same, coalesced to at most once every 250 us: called right before
+// reading DirectInput/XInput/Win32 key state so input arriving during a
+// frame-boundary wait is never delayed to the next frame.
+void PumpHostEventsIfStale();
 
 // Games that link SDL2 themselves (recomp_sdl2): an SDL2 window is an
 // HWND too, so Win32 and DXGI calls on the HWND the game gets from
