@@ -498,6 +498,12 @@ if(APPLE)
   target_link_libraries(rt_denoise_test PRIVATE recomp_gfx "-framework Metal" "-framework Foundation")
   add_test(NAME rt_denoise COMMAND rt_denoise_test)
   set_tests_properties(rt_denoise PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "MTL_DEBUG_LAYER=1")
+
+  add_executable(metalfx_v27_test metalfx_v27_test.mm)
+  set_source_files_properties(metalfx_v27_test.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-std=c++20")
+  target_link_libraries(metalfx_v27_test PRIVATE "-framework Metal" "-framework MetalFX" "-framework Foundation")
+  add_test(NAME metalfx_v27 COMMAND metalfx_v27_test)
+  set_tests_properties(metalfx_v27 PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "MTL_DEBUG_LAYER=1")
 endif()
 
 # metal_output_curve_test: the curve the Metal backend puts the frame
