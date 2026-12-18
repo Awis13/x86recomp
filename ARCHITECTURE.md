@@ -25,6 +25,15 @@ shapes the design:
    renderer is a requirement, not an afterthought. Nothing in the lifter
    output or the runtime may assume an x86 host, 4 KiB pages, or
    Linux-only APIs outside a platform layer.
+   One narrow exception to "no assembly, no host FPU state": the stack
+   switch of guest fibers, src/runtime/platform_fiber.S. It is a separate
+   assembly file with a path per host architecture (arm64, x86-64), not
+   inline assembly in C++, which stays forbidden: C++ cannot switch the
+   stack pointer, and ucontext is deprecated on macOS and does nothing on
+   iOS and tvOS. Its x86-64 path saves and loads MXCSR and the x87
+   control word because the SysV ABI makes them callee-saved: it keeps
+   each context's host floating-point environment, and never sets one of
+   its own.
 2. No emulation in the shipping binary: no interpreter, no JIT, no
    runtime x86 decoding, no fallback path. Every guest instruction that
    can execute is lifted to C++ ahead of time. An indirect branch to an
@@ -102,7 +111,9 @@ its lifted code with `recomp_add_lifted()`, and fills a
   "Display modes, fullscreen and presentation");
 - `user_lang_id`: the user's language, a Windows LANGID (default 0x0409,
   US English), for games that pick the language of their text from it
-  (see "HLE surface", kernel32).
+  (see "HLE surface", kernel32);
+- `lifted_dlls`, `lifted_dll_dir`: DLLs lifted with the EXE, the game's
+  own or mods loaded for the user (see "Multiple modules").
 
 The game's executable holds its lifted code, its replacements and
 `main()`; the runtime, the x87 model, the HLE modules and the libraries
@@ -162,6 +173,8 @@ src/runtime/platform.{h,cpp} holds what POSIX does not cover the same way
 on Linux and macOS; the rest of the runtime has no OS #ifdefs:
 - the guest main thread's stack switch (ucontext, deprecated but working
   on Darwin, where it needs _XOPEN_SOURCE);
+- the resumable stack switch of fibers (platform_fiber.S, hand-written
+  for arm64 and x86-64: see Fibers);
 - decoding a fault's signal context (write bit, pc, caller);
 - leaving a fault with a C++ exception. glibc's unwinder steps through
   the kernel's signal frame, so a guest exception raised while an access
@@ -341,16 +354,134 @@ separate game, client-game and UI modules) have every module lifted:
   (the DLL's entry point is not in the function table).
 - GameConfig::lifted_dlls lists them. All are mapped at startup (their
   ranges are reserved before the allocator hands out memory); imports
-  are bound to HLE thunks like the EXE's. The dispatcher keeps one dense
-  table per module's .text.
+  are bound to HLE thunks like the EXE's, and an import from another
+  listed DLL (by name or ordinal) to its export. The dispatcher keeps one
+  dense table per module's .text.
+- The list is the game's to give at startup, so a port can generate it
+  at build time: one that lifts the user's mods with the game (each
+  prepared at a base of its own, the set differing per user) gives each
+  one's guest path below guest_dir (`name`: GetModuleFileName, and its
+  file name is its module name), its base, the host file mapped for it
+  (`file`: a host path taken as it is, absolute or below
+  `lifted_dll_dir`, an app's prepared mods folder say; empty: `name` in
+  the game directory, found as guest paths are), the SHA-256 of the file
+  the lifter read, and `auto_load`. Lifted code has the module's
+  addresses compiled in, so the file must be that one byte for byte. A
+  DLL of the user's (a checksum or `auto_load` given) is left out, with a
+  warning saying why, when its file is missing or differs (naming both
+  checksums), when it has the file name of one listed before it (two
+  mods' files of the same name in different folders), when it has TLS
+  callbacks, or when it needs a static TLS slot and none is left; so is
+  every listed DLL that imports from one left out, as if not installed
+  (LoadLibrary then answers ERROR_MOD_NOT_FOUND, and its warning repeats
+  why). An EXE import from one, a malformed checksum, and for the game's
+  own DLLs a name listed twice, TLS callbacks or no TLS slot left, are
+  fatal errors. Without a checksum a
+  missing file is fatal, as before. Games with a fixed list give names
+  (and bases) only. The lines are for players: "mod <name>: loaded at
+  <base>", "mod <name>: not loaded: <why>".
+- `auto_load` is the ASI loader's job: right after the EXE's static
+  imports are initialised, before its entry point (where ASI loaders
+  load mods: when the game's own code starts), each such DLL is
+  loaded in list order through the LoadLibrary path (dependencies first,
+  DllMain under the loader lock), with one line each: "loaded at
+  <base>", or a warning saying why not (its DllMain, or that of a DLL it
+  needs, returned FALSE); the game goes on. <ID>_LOAD_MODS=0 loads none
+  (a launcher's switch).
 - LoadLibrary counts references and runs DllMain under a loader lock;
   GetProcAddress returns the real export VA (by name or ordinal),
   GetModuleHandle/GetModuleFileName know the module while it is loaded.
-  After the last FreeLibrary (DllMain detach) the next load maps the file
-  afresh, so the DLL starts from its initial data as after a real unload.
-- Static TLS in a lifted DLL is refused: Windows XP did not set it up for
-  LoadLibrary'd DLLs, so DLLs of that era have none.
+  A DllMain(PROCESS_ATTACH) that returns FALSE gets DllMain(PROCESS_
+  DETACH) at once and its DLL is unloaded, with the dependencies it took,
+  as Windows documents. After the last FreeLibrary (DllMain detach) the
+  next load maps the file afresh, so the DLL starts from its initial data
+  as after a real unload. ExitProcess ends the process at once: no
+  DllMain sees PROCESS_DETACH at exit (on Windows they would, after every
+  other thread was killed).
+- Static TLS (__declspec(thread)) in a lifted DLL is set up as Vista and
+  later do for LoadLibrary'd DLLs, in 32-bit and x64 processes alike:
+  each such DLL gets a TLS index after the EXE's, written to its
+  AddressOfIndex, and every thread a block for each (a copy of the
+  template plus its zero fill), made when the thread is created. A DLL
+  mapped afresh keeps its index, and threads that already exist keep
+  their blocks as they are. The TLS array has 64 slots, so 63 such DLLs
+  at most: one more is left out if it is the user's, else a fatal error.
+  TLS callbacks are refused, as in the EXE (a user's DLL with them is
+  left out).
   DLL_THREAD_ATTACH/DETACH are not sent (not needed so far).
+
+### Fibers
+CreateFiber(Ex), ConvertThreadToFiber(Ex), SwitchToFiber, DeleteFiber,
+ConvertFiberToThread and IsThreadAFiber, for 32-bit guests
+(hle/kernel32_fiber.cpp; mods that run scripts as coroutines use them).
+Since the host stack mirrors the guest's, a fiber has two stacks: a guest
+one (committed whole, as a thread's: the commit size, or the EXE's
+reserve) and a host one (32 times that, 16-256 MiB, mapped untouched,
+with an inaccessible guard page below), so that a deep guest recursion
+overflows the guest stack first. The ratio was measured once, on one
+game's lifted code (arm64, -O2): host frames against the guest stack
+bytes the same function holds at its deepest call site, where nearly
+all functions were well below 32 times. Other games and compilers may
+differ. The 16 MiB floor is for host code without guest frames (a
+graphics call made on the fiber); a thread's host stack is 256 MiB.
+- SwitchToFiber is called from guest code, so the fiber left is inside
+  that call, and so is the one resumed (or it is new). The switch saves
+  the guest registers the caller keeps (ebx esi edi ebp esp, and ecx edx
+  EFLAGS, since lifted code may pass flags through an import) and the
+  TEB fields that are a fiber's (fs:[0] ExceptionList, fs:[4] StackBase,
+  fs:[8] StackLimit), loads the other fiber's and its FIBER pointer into
+  fs:[0x10], then switches host stacks; the resumed fiber returns from its
+  own SwitchToFiber. GetCurrentFiber and GetFiberData are fs:[0x10] and
+  its first dword, as on Windows; a thread that is not a fiber has 0x1E00
+  there (NT_TIB's Version). A fiber made with FIBER_FLAG_FLOAT_SWITCH
+  has an x87 CW and MXCSR of its own, saved when it is left and loaded
+  when it is resumed (a new one starts with Windows' defaults); other
+  fibers use the thread's as the last fiber left them.
+- The host switch (platform::SwitchFiberContext) pushes the callee-saved
+  registers (arm64 x19-x30 and d8-d15; x86-64 rbx rbp r12-r15, MXCSR and
+  x87 CW), swaps the stack pointer and pops the other side's. It is
+  assembly on every host, Apple's included: swapcontext returns at once
+  on iOS and tvOS and is deprecated on macOS. What has run: the arm64
+  path on macOS (fiber_test), the x86-64 path under Rosetta only. Both
+  paths assemble for Linux (aarch64, x86-64) and the arm64 one for iOS
+  and tvOS, but were never linked or run there. A new fiber's host stack
+  starts in recomp_fiber_start, whose frame has no caller (CFI and frame
+  pointer), so unwinders and backtraces stop at the fiber's first frame.
+- The C++ runtime's per-thread exception state (the exceptions being
+  handled, the uncaught count) is swapped with the fiber: lifted code runs
+  continuations inside catch blocks, and a fiber suspended in one must not
+  have the next fiber end it. So is the import call the watchdog names in a
+  hang report: a fiber running guest code is in none, whichever
+  SwitchToFiber started it.
+- Exceptions on a fiber's host stack unwind as on a thread's: GuestResume
+  and GuestThreadExit to their catchers above, and a guest access
+  violation goes to the fiber's own SEH chain (exception dispatch takes the
+  stack bounds from the TEB, which the switch changes) and, on Darwin,
+  leaves the faulting frame by RedirectToCall as anywhere.
+- Ending a fiber ends its thread, as on Windows: its start routine
+  returning (exit code: its EAX), ExitThread, or DeleteFiber of the running
+  fiber (exit code 1). The thread's own host stack, which goes down to
+  RunGuestThread, belongs to the fiber the thread was converted to: the
+  ending fiber switches to that one, which throws GuestThreadExit from
+  its SwitchToFiber, and the thread unwinds and ends there.
+- DeleteFiber of a suspended fiber frees its FIBER and both stacks without
+  unwinding its host frames, as Windows drops its stack. A fiber that has
+  just ended its thread is still under the thread until its switch away
+  is done: DeleteFiber from another thread then frees its FIBER, and the
+  thread frees the rest once it has left the fiber's host stack. When a
+  thread ends, the host stacks of its suspended fibers go at once (no
+  thread can resume them); their FIBERs and guest stacks stay until
+  DeleteFiber. A host lock held
+  by those frames stays held (a graphics call that called back into guest
+  code that switched away). A fiber runs only on the thread it first ran
+  on (lifted frames keep their thread's Ctx), where Windows lets a fiber
+  move between threads; such a switch is a fatal error naming both.
+- Fiber-local storage stays TLS: a thread's fibers share its FLS slots,
+  as with CRTs from before FLS, and the CRT's per-thread data with them.
+  On Windows each fiber has its own, so a guest catch block (an MSVC CRT
+  keeps the exception being handled there) that switches to another fiber
+  which throws would see that one's; not needed so far.
+- x64 guests: not supported (a fatal error), like their SEH.
 
 ### x87: full 80-bit model
 Games depend on x87 state (some run all their float maths under
@@ -941,8 +1072,9 @@ late-frame rule; on an idle host wake-ups land 15-30 us (Linux) or
 ### HLE surface
 - kernel32: heap/virtual memory in the arena, files with case-insensitive
   path mapping onto the game dir, MapViewOfFile as mmap into the arena,
-  threads (one Ctx + guest stack each), events, mutexes, critical
-  sections, TLS (TEB at a fixed guest VA, fs:[0x2c]), time, locale.
+  threads (one Ctx + guest stack each), fibers (see Fibers), events,
+  mutexes, critical sections, TLS (TEB at a fixed guest VA, fs:[0x2c]),
+  time, locale.
   The user's language is `GameConfig::user_lang_id`, which
   <ID>_LANG_ID=0x0419 overrides (hexadecimal, the 0x prefix required:
   every other numeric switch is decimal, and 1049 must not quietly be
@@ -963,8 +1095,47 @@ late-frame rule; on an idle host wake-ups land 15-30 us (Linux) or
   GetLocaleInfo answers US English for any locale, as do GetDateFormat,
   GetTimeFormat and the keyboard layout (00000409); VerLanguageNameA
   names only 0x0409 and answers "Language Neutral" for any other id.
+  The private profile functions (GetPrivateProfileString, -Int and
+  -Section, WritePrivateProfileString; A and W) read and write .ini files
+  as Windows documents them (hle/profile.h, hle/kernel32_profile.cpp):
+  names compare case-insensitively, ';' lines are comments, quotes around
+  a value are dropped, a missing key or file gives the default (trailing
+  blanks stripped) and ERROR_FILE_NOT_FOUND, a value is truncated to
+  nSize-1 and an enumeration (null section or key) to nSize-2 with two
+  NULs. Where the documentation leaves it open, the boundary follows
+  Wine's reference behaviour: a list that fills the buffer exactly is
+  reported as truncated. A file name without a directory is in
+  C:\WINDOWS. Reads take the overlay copy of an install file if there
+  is one; writes go to the overlay (or the per-user tree outside the
+  install), never to the install, so the next read sees them; a file the
+  game reads in place of another (GameConfig::read_redirect) is the one
+  written. A write replaces the file in one step (a synced temporary file
+  renamed over it). UTF-16LE files (byte order mark) stay UTF-16, others
+  are Windows-1252 (or UTF-8 with its mark). No cache: every call reads
+  the file.
+  There is no console: GetConsoleMode and ReadConsoleW fail as for a
+  handle that is no console (ERROR_INVALID_HANDLE), AllocConsole fails
+  (ERROR_NOT_SUPPORTED; Windows would open a console window), and
+  WriteConsole writes to the host's stdout.
+  GetModuleHandleEx finds the EXE or a loaded lifted DLL by address too
+  and follows the PIN and UNCHANGED_REFCOUNT rules; the pseudo modules
+  of HLE DLLs hold no guest addresses. VirtualProtect needs the whole
+  range committed and lpflOldProtect, as on Windows; code of the EXE
+  and of lifted DLLs is ordinary guest memory, so a DLL that patches
+  code (its own call sites, another module's instructions) succeeds, but
+  the patch changes only the bytes the guest reads: the lifted code that
+  runs stays as lifted. A patch that must change behaviour needs the
+  lifter or a hook. Code sections are mapped read-only (PAGE_READONLY,
+  not PAGE_EXECUTE_READ) in what VirtualQuery and VirtualProtect report.
 - user32/gdi32: SDL3 windows; SDL events translated to WM_* and fed to
-  the guest WndProc through PeekMessage/DispatchMessage.
+  the guest WndProc through PeekMessage/DispatchMessage. Windows have no
+  ANSI or Unicode kind (IsWindowUnicode is false): Get/SetWindowLongW
+  and CallWindowProcW are the A functions, so subclassing with
+  SetWindowLongW(GWL_WNDPROC) routes every message the window gets
+  through the new procedure, and CallWindowProcW reaches the previous
+  one with the message unchanged. Messages reach every procedure in
+  their ANSI form (WM_CHAR in Windows-1252, text pointers to ANSI
+  strings).
 - advapi32: registry backed by a small file, seeded per game.
 - ole32: CoCreateInstance for the classes HLE modules register (fails
   cleanly otherwise); oleaut32 BSTRs.
@@ -1222,9 +1393,8 @@ Guest address space:
   the allocator hands out [4 GiB, TEBs).
 - The PEB and TEBs have the x64 layouts (TEB Self +0x30, TLS array
   +0x58, PEB +0x60, LastErrorValue +0x68, TlsSlots +0x1480); x64 guests
-  see Windows 10 22H2. Lifted x64 DLLs may have static TLS (Vista and
-  later set it up for LoadLibrary'd DLLs): each gets a TLS index after
-  the EXE's, and every thread a block for each.
+  see Windows 10 22H2. Lifted DLLs may have static TLS, as in
+  32-bit processes ("Multiple modules").
 - Lifted code adds A to the base without masking. A wild pointer outside
   the window would reach host memory instead of faulting; guest pointers
   come from the guest's own image, stack and allocator, so this needs a

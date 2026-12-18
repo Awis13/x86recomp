@@ -231,8 +231,11 @@ void ReleaseLifted(Ctx& c, Module& m);
 // initialising) those not loaded yet, then runs m's DllMain(PROCESS_ATTACH):
 // as the Windows loader orders it, a module's static dependencies are
 // initialised before it, and they stay loaded while it is. Caller holds
-// the loader lock and has counted m's reference.
-bool AttachLifted(Ctx& c, Module& m) {
+// the loader lock and has counted m's reference. On failure, *why says
+// which DllMain returned FALSE; a DLL whose DllMain did gets
+// DllMain(PROCESS_DETACH) at once, as on Windows, and is unloaded (maps
+// afresh on its next load), and so are the dependencies it took.
+bool AttachLifted(Ctx& c, Module& m, std::string* why) {
   std::vector<Module*> taken;
   auto undo = [&] {
     for (Module* d : taken)
@@ -244,8 +247,9 @@ bool AttachLifted(Ctx& c, Module& m) {
       continue;
     }
     if (d->stale) MapModule(*d);
-    if (!AttachLifted(c, *d)) {
-      WarnF("%s: DllMain of its dependency %s failed\n", m.name.c_str(), d->name.c_str());
+    std::string dep_why;
+    if (!AttachLifted(c, *d, &dep_why)) {
+      *why = "it needs " + d->guest_name + ", which did not load: " + dep_why;
       d->refs = 0;
       undo();
       return false;
@@ -253,6 +257,8 @@ bool AttachLifted(Ctx& c, Module& m) {
     taken.push_back(d);
   }
   if (!CallDllMain(c, m, kDllProcessAttach)) {
+    *why = "its DllMain returned FALSE";
+    CallDllMain(c, m, kDllProcessDetach);
     undo();
     return false;
   }
@@ -265,7 +271,7 @@ bool AttachLifted(Ctx& c, Module& m) {
 void ReleaseLifted(Ctx& c, Module& m) {
   CallDllMain(c, m, kDllProcessDetach);
   for (Module* d : LiftedDeps(m))
-    if (d->refs && --d->refs == 0) ReleaseLifted(c, *d);
+    if (d->refs && !d->pinned && --d->refs == 0) ReleaseLifted(c, *d);
 }
 
 // A guest string argument, ANSI or UTF-16.
@@ -291,6 +297,53 @@ gaddr ModuleHandleOf(gaddr name, bool wide) {
 HLE64("kernel32.dll", GetModuleHandleA, 1) { return ModuleHandleOf(Arg(c, 0), false); }
 HLE64("kernel32.dll", GetModuleHandleW, 1) { return ModuleHandleOf(Arg(c, 0), true); }
 
+// GetModuleHandleEx(flags, name or address, &module): GetModuleHandle that
+// can find the module holding an address (FROM_ADDRESS: the EXE or a
+// loaded lifted DLL; the pseudo modules of the DLLs provided here hold no
+// guest code or data), and that takes a reference on a lifted DLL unless
+// told not to (UNCHANGED_REFCOUNT) or pins it (PIN: FreeLibrary no longer
+// unloads it).
+constexpr uint32_t kModulePin = 1, kModuleUnchangedRefcount = 2, kModuleFromAddress = 4;
+constexpr uint32_t kModuleFlagsKnown = kModulePin | kModuleUnchangedRefcount | kModuleFromAddress;
+
+uint32_t ModuleHandleEx(gaddr name, bool wide, uint32_t flags, gaddr out) {
+  if (out) Wr32(out, 0);
+  if (!out || (flags & ~kModuleFlagsKnown) ||
+      ((flags & kModulePin) && (flags & kModuleUnchangedRefcount))) {
+    SetLastError(kErrorInvalidParameter);
+    return 0;
+  }
+  std::lock_guard<std::recursive_mutex> l(g_loader_mu);
+  gaddr h = 0;
+  if (flags & kModuleFromAddress) {
+    const PeImage& exe = g_proc->img;
+    if (name >= exe.image_base && name - exe.image_base < exe.image_size) h = exe.image_base;
+    for (const Module& m : g_proc->modules)
+      if (m.refs && name >= m.img.image_base && name - m.img.image_base < m.img.image_size)
+        h = m.img.image_base;
+    if (!h) {
+      SetLastError(kErrorModNotFound);
+      return 0;
+    }
+  } else {
+    h = ModuleHandleOf(name, wide);
+    if (!h) return 0;  // ModuleHandleOf set the error
+  }
+  if (Module* m = LoadedDllAt(h)) {
+    if (flags & kModulePin) m->pinned = true;
+    else if (!(flags & kModuleUnchangedRefcount)) m->refs++;
+  }
+  Wr32(out, h);
+  return 1;
+}
+
+HLE("kernel32.dll", GetModuleHandleExA, 3) {
+  return ModuleHandleEx(Arg(c, 1), false, Arg(c, 0), Arg(c, 2));
+}
+HLE("kernel32.dll", GetModuleHandleExW, 3) {
+  return ModuleHandleEx(Arg(c, 1), true, Arg(c, 0), Arg(c, 2));
+}
+
 // GetModuleFileNameW: as GetModuleFileNameA, in WCHARs.
 HLE64("kernel32.dll", GetModuleFileNameW, 3) {
   gaddr mod = Arg(c, 0), buf = Arg(c, 1);
@@ -303,7 +356,7 @@ HLE64("kernel32.dll", GetModuleFileNameW, 3) {
       SetLastError(kErrorModNotFound);
       return 0;
     }
-    path = GuestGameDir() + "\\" + Game().lifted_dlls[size_t(m - g_proc->modules.data())].name;
+    path = GuestGameDir() + "\\" + m->guest_name;
   } else {
     path = GuestExePath();
   }
@@ -325,8 +378,7 @@ HLE64("kernel32.dll", GetModuleFileNameA, 3) {
       SetLastError(kErrorModNotFound);
       return 0;
     }
-    path = GuestGameDir() + "\\" +
-           Game().lifted_dlls[size_t(m - g_proc->modules.data())].name;
+    path = GuestGameDir() + "\\" + m->guest_name;
   }
   if (!size) return 0;
   std::string s = path.substr(0, size - 1);
@@ -334,23 +386,36 @@ HLE64("kernel32.dll", GetModuleFileNameA, 3) {
   return uint32_t(s.size());
 }
 
+// LoadLibrary of lifted DLL m: its handle, or 0 with *why. Takes the
+// loader lock.
+gaddr LoadLifted(Ctx& c, Module& m, std::string* why) {
+  std::lock_guard<std::recursive_mutex> l(g_loader_mu);
+  if (m.refs++) return m.img.image_base;
+  if (m.stale) MapModule(m);
+  if (!AttachLifted(c, m, why)) {
+    m.refs = 0;
+    return 0;
+  }
+  return m.img.image_base;
+}
+
 // LoadLibrary(Ex)A/W: lifted DLLs, and the HLE modules.
 gaddr LoadModule(Ctx& c, const char* api, const std::string& n) {
   if (Module* m = LiftedDll(n)) {
-    std::lock_guard<std::recursive_mutex> l(g_loader_mu);
-    if (m->refs++) return m->img.image_base;
-    if (m->stale) MapModule(*m);
-    if (!AttachLifted(c, *m)) {
-      WarnF("%s(%s): DllMain failed\n", api, n.c_str());
-      m->refs = 0;
+    std::string why;
+    const gaddr h = LoadLifted(c, *m, &why);
+    if (!h) {
+      WarnF("%s(%s): %s\n", api, n.c_str(), why.c_str());
       SetLastError(kErrorDllInitFailed);
-      return 0;
     }
-    return m->img.image_base;
+    return h;
   }
   gaddr h = ModuleHandle(n);
   if (!h) {
-    WarnF("%s(%s): not provided\n", api, n.c_str());
+    if (const std::string why = WhyNotMapped(n); !why.empty())
+      WarnF("%s(%s): not loaded at startup: %s\n", api, n.c_str(), why.c_str());
+    else
+      WarnF("%s(%s): not provided\n", api, n.c_str());
     SetLastError(kErrorModNotFound);
   }
   return h;
@@ -369,7 +434,7 @@ HLE64("kernel32.dll", LoadLibraryExW, 3) {
 
 HLE64("kernel32.dll", FreeLibrary, 1) {
   std::lock_guard<std::recursive_mutex> l(g_loader_mu);
-  if (Module* m = LoadedDllAt(Arg(c, 0)); m && --m->refs == 0) ReleaseLifted(c, *m);
+  if (Module* m = LoadedDllAt(Arg(c, 0)); m && !m->pinned && --m->refs == 0) ReleaseLifted(c, *m);
   return 1;
 }
 
@@ -511,6 +576,20 @@ HLE("kernel32.dll", WriteConsoleW, 5) {
   if (Arg(c, 3)) Wr32(Arg(c, 3), n);
   return 1;
 }
+// AllocConsole: there is no console to make (output to the standard
+// handles goes to the host's stdout and stderr), so it fails, and the
+// handles stay what they were; Windows would open a console window.
+HLE("kernel32.dll", AllocConsole, 0) {
+  SetLastError(kErrorNotSupported);
+  return 0;
+}
+// ReadConsoleW(input, buffer, chars, &read, control): no handle is a
+// console input buffer here, so it fails as Windows does for a handle that
+// is not one (a file or a pipe), writing nothing.
+HLE("kernel32.dll", ReadConsoleW, 5) {
+  SetLastError(kErrorInvalidHandle);
+  return 0;
+}
 
 HLE("kernel32.dll", GetProcessId, 1) {
   const uint32_t h = Arg(c, 0);
@@ -611,6 +690,12 @@ HLE64("kernel32.dll", IsDebuggerPresent, 0) { return 0; }
 
 HLE64("kernel32.dll", OutputDebugStringA, 1) {
   std::fprintf(stderr, "[guest] %s", GStr(Arg(c, 0)).c_str());
+  return 0;
+}
+HLE64("kernel32.dll", OutputDebugStringW, 1) {
+  const std::u16string w = GWStr(Arg(c, 0));
+  bool bad;
+  std::fprintf(stderr, "[guest] %s", Utf16ToUtf8(w.data(), w.size(), &bad).c_str());
   return 0;
 }
 
@@ -905,11 +990,26 @@ HLE64("kernel32.dll", VirtualFree, 3) {
   return 0;
 }
 
+// VirtualProtect(addr, size, new, &old): every page of the range must be
+// committed (ERROR_INVALID_ADDRESS otherwise) and `old` is required
+// (ERROR_NOACCESS); old gets the first page's protection. Code of the EXE
+// and of lifted DLLs is ordinary committed guest memory, so making it
+// writable succeeds as on Windows; a patch written there changes the
+// bytes the guest reads, not the lifted code that runs.
 HLE("kernel32.dll", VirtualProtect, 4) {
   uint32_t addr = Arg(c, 0), size = Arg(c, 1), prot = Arg(c, 2),
            old = Arg(c, 3);
-  if (old) Wr32(old, ProtToWin(g_proc->mem.QueryProt(addr)));
-  return g_proc->mem.Protect(addr, size, ProtFromWin(prot)) ? 1 : 0;
+  if (!old) {
+    SetLastError(kErrorNoAccess);
+    return 0;
+  }
+  const uint32_t was = ProtToWin(g_proc->mem.QueryProt(addr));
+  if (!g_proc->mem.Protect(addr, size, ProtFromWin(prot))) {
+    SetLastError(kErrorInvalidAddress);
+    return 0;
+  }
+  Wr32(old, was);
+  return 1;
 }
 
 HLE("kernel32.dll", VirtualLock, 2) { return 1; }
@@ -1029,9 +1129,11 @@ HLE64("kernel32.dll", TlsFree, 1) {
   return 1;
 }
 
-// Fiber-local storage: there are no fibers, so FLS is TLS (the CRT uses it
-// through GetProcAddress when present). FlsAlloc's destructor callback is
-// not run at thread exit.
+// Fiber-local storage is TLS: the fibers of a thread share its slots
+// (kernel32_fiber.cpp), as TLS-only CRTs did before FLS existed. The CRT
+// uses FLS through GetProcAddress when present, for its per-thread data,
+// which the fibers of a thread then share too. FlsAlloc's destructor
+// callback is run neither at thread exit nor by DeleteFiber.
 HLE("kernel32.dll", FlsAlloc, 1) {
   GuestSyncPoint sync;
   std::lock_guard<std::mutex> l(g_tls_mu);
@@ -1159,7 +1261,27 @@ void AttachExeImports(Ctx& c) {
     Module* d = LiftedDll(imp.dll);
     if (!d || d->refs) continue;
     d->refs = 1;
-    if (!AttachLifted(c, *d)) FatalF("%s: DllMain failed at startup", d->name.c_str());
+    std::string why;
+    if (!AttachLifted(c, *d, &why)) FatalF("%s at startup: %s", d->name.c_str(), why.c_str());
+  }
+}
+
+void LoadAutoLoadDlls(Ctx& c) {
+  if (std::none_of(g_proc->modules.begin(), g_proc->modules.end(),
+                   [](const Module& m) { return m.auto_load; }))
+    return;
+  if (const char* e = Env("LOAD_MODS"); e && e[0] == '0') {
+    std::fprintf(stderr, "mods: none loaded (%s_LOAD_MODS=0)\n", win32::Upper(Game().id).c_str());
+    return;
+  }
+  for (Module& m : g_proc->modules) {
+    if (!m.auto_load) continue;
+    std::string why;
+    if (const gaddr h = LoadLifted(c, m, &why))
+      std::fprintf(stderr, "mod %s: loaded at %08llX\n", m.guest_name.c_str(),
+                   (unsigned long long)h);
+    else
+      WarnF("mod %s: not loaded: %s\n", m.guest_name.c_str(), why.c_str());
   }
 }
 

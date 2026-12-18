@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(x86recomp LANGUAGES C CXX)
+project(x86recomp LANGUAGES C CXX ASM)  # ASM: runtime/platform_fiber.S
 if(APPLE)
   enable_language(OBJCXX)  # gfx/metal_device.mm
 endif()
@@ -126,7 +126,9 @@ add_library(recomp_runtime SHARED
   src/runtime/pacing.cpp
   src/runtime/perf.cpp
   src/runtime/platform.cpp
+  src/runtime/platform_fiber.S
   src/runtime/process.cpp
+  src/runtime/sha256.cpp
   src/runtime/watchdog.cpp
   src/runtime/guest_alloc.cpp
   src/runtime/lazy_mem.cpp
@@ -137,6 +139,9 @@ add_library(recomp_runtime SHARED
   src/runtime/hle/kernel32_file.cpp
   src/runtime/hle/kernel32_sync.cpp
   src/runtime/hle/kernel32_seh.cpp
+  src/runtime/hle/kernel32_fiber.cpp
+  src/runtime/hle/kernel32_profile.cpp
+  src/runtime/hle/profile.cpp
   src/runtime/hle/seh64.cpp
   src/runtime/hle/kernel32_misc.cpp
   src/runtime/hle/advapi32.cpp

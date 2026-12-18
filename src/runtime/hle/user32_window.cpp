@@ -2016,11 +2016,21 @@ HLE("user32.dll", GetWindowTextLengthA, 1) {
   return w ? uint32_t(w->title.size()) : 0;
 }
 
-HLE("user32.dll", GetWindowLongA, 2) {
+// Get/SetWindowLongA and W. Windows here have no ANSI or Unicode kind
+// (IsWindowUnicode is false): the W functions read and set the same
+// fields, GWL_WNDPROC included, so a procedure set with SetWindowLongW
+// replaces the window's procedure for every message (Send, Dispatch) and
+// the previous one is returned as is, for CallWindowProc. Messages reach
+// every procedure in their ANSI form (WM_CHAR in Windows-1252).
+
+uint32_t GetWindowLong(Ctx& c) {
   std::lock_guard<std::recursive_mutex> l(g_mu);
   Window* w = Win(Arg(c, 0));
   int32_t idx = int32_t(Arg(c, 1));
-  if (!w) return 0;
+  if (!w) {
+    SetLastError(kErrorInvalidWindowHandle);
+    return 0;
+  }
   switch (idx) {
     case GWL_WNDPROC: return w->wndproc;
     case GWL_HINSTANCE: return w->hinst;
@@ -2038,12 +2048,18 @@ HLE("user32.dll", GetWindowLongA, 2) {
   return 0;
 }
 
-HLE("user32.dll", SetWindowLongA, 3) {
+HLE("user32.dll", GetWindowLongA, 2) { return GetWindowLong(c); }
+HLE("user32.dll", GetWindowLongW, 2) { return GetWindowLong(c); }
+
+uint32_t SetWindowLong(Ctx& c) {
   std::lock_guard<std::recursive_mutex> l(g_mu);
   Window* w = Win(Arg(c, 0));
   int32_t idx = int32_t(Arg(c, 1));
   uint32_t v = Arg(c, 2), old = 0;
-  if (!w) return 0;
+  if (!w) {
+    SetLastError(kErrorInvalidWindowHandle);
+    return 0;
+  }
   switch (idx) {
     case GWL_WNDPROC: old = w->wndproc; w->wndproc = v; return old;
     case GWL_HWNDPARENT: old = w->parent; w->parent = v; return old;
@@ -2058,6 +2074,9 @@ HLE("user32.dll", SetWindowLongA, 3) {
   }
   return old;
 }
+
+HLE("user32.dll", SetWindowLongA, 3) { return SetWindowLong(c); }
+HLE("user32.dll", SetWindowLongW, 3) { return SetWindowLong(c); }
 
 // ---- focus and activation ---------------------------------------------------------
 
@@ -2273,9 +2292,14 @@ HLE("user32.dll", TranslateMessage, 1) {
 HLE("user32.dll", TranslateAcceleratorA, 3) { return 0; }
 HLE("user32.dll", IsDialogMessageA, 2) { return 0; }
 
-HLE("user32.dll", CallWindowProcA, 5) {
+// CallWindowProcA/W(proc, hwnd, msg, wparam, lparam): the procedure
+// called directly with the message (see GetWindowLong: no ANSI/Unicode
+// translation).
+uint32_t CallWindowProc(Ctx& c) {
   return CallGuest(c, Arg(c, 0), {Arg(c, 1), Arg(c, 2), Arg(c, 3), Arg(c, 4)});
 }
+HLE("user32.dll", CallWindowProcA, 5) { return CallWindowProc(c); }
+HLE("user32.dll", CallWindowProcW, 5) { return CallWindowProc(c); }
 
 uint32_t DefWindowProc(Ctx& c) {
   uint32_t hwnd = Arg(c, 0), msg = Arg(c, 1), wp = Arg(c, 2);

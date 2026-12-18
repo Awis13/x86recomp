@@ -237,6 +237,78 @@ set_tests_properties(locale_port_invalid PROPERTIES
 add_executable(file_paths_test file_paths_test.cpp)
 target_link_libraries(file_paths_test PRIVATE recomp_runtime)
 add_test(NAME file_paths COMMAND file_paths_test)
+# lifted_dll_tls_test: static TLS of 32-bit lifted DLLs (process.cpp,
+# MapModule and InitTeb): the index written to AddressOfIndex, a block per
+# thread copied from the template, threads created later and a remapped
+# DLL; a DLL with TLS callbacks and a DLL past the TLS array's slots are
+# refused. Its DLLs (tests/pe_image_builder.h) are written into the build
+# tree; portable.
+add_executable(lifted_dll_tls_test lifted_dll_tls_test.cpp)
+target_link_libraries(lifted_dll_tls_test PRIVATE recomp_runtime)
+add_test(NAME lifted_dll_tls COMMAND lifted_dll_tls_test ${CMAKE_CURRENT_BINARY_DIR})
+add_test(NAME lifted_dll_tls_callbacks
+         COMMAND lifted_dll_tls_test ${CMAKE_CURRENT_BINARY_DIR} callbacks)
+set_tests_properties(lifted_dll_tls_callbacks PROPERTIES
+                     PASS_REGULAR_EXPRESSION "FATAL: a\\.dll has TLS callbacks")
+add_test(NAME lifted_dll_tls_slots COMMAND lifted_dll_tls_test ${CMAKE_CURRENT_BINARY_DIR} slots)
+set_tests_properties(lifted_dll_tls_slots PROPERTIES PASS_REGULAR_EXPRESSION
+  "FATAL: lifted DLL t64\\.dll has static TLS, but all 64 TLS slots are taken")
+# lifted_dll_load_test: lifted DLLs given at startup (GameConfig::
+# lifted_dlls, process.cpp and kernel32.cpp), through RunProcess with a
+# fake EXE and DLLs: files checked by SHA-256 and left out when they
+# differ, auto-loading in list order before the entry point (dependencies
+# first, a failing DllMain detached and reported), <ID>_LOAD_MODS=0, a
+# fixed list as games give it, imports between lifted DLLs, a mod with
+# the file name of another, one with TLS callbacks and one no static TLS
+# slot is left for (left out, with the log lines players read), refusals
+# at startup. Its files are written into the build tree; portable.
+add_executable(lifted_dll_load_test lifted_dll_load_test.cpp)
+target_link_libraries(lifted_dll_load_test PRIVATE recomp_runtime)
+foreach(_mode auto off fixed tls_full exe_needs twice bad_sha256 fixed_callbacks)
+  add_test(NAME lifted_dll_load_${_mode}
+           COMMAND lifted_dll_load_test ${CMAKE_CURRENT_BINARY_DIR} ${_mode})
+endforeach()
+set_tests_properties(lifted_dll_load_exe_needs PROPERTIES PASS_REGULAR_EXPRESSION
+  "FATAL: import d\\.dll!Thing: d\\.dll was not loaded: the file differs from the one this game was built with")
+set_tests_properties(lifted_dll_load_twice PROPERTIES PASS_REGULAR_EXPRESSION
+  "FATAL: GameConfig::lifted_dlls: b\\.dll is listed twice")
+set_tests_properties(lifted_dll_load_bad_sha256 PROPERTIES PASS_REGULAR_EXPRESSION
+  "FATAL: GameConfig::lifted_dlls: c\\.dll: sha256 \"c0ffee\" is not 64 hex digits")
+set_tests_properties(lifted_dll_load_fixed_callbacks PROPERTIES PASS_REGULAR_EXPRESSION
+  "FATAL: cb\\.dll has TLS callbacks: not supported")
+# fiber_test: fibers (hle/kernel32_fiber.cpp, platform_fiber.S): every
+# callee-saved host register across the context switch; guest code in the
+# form of lifted code switching 1000 times between a converted thread and
+# a fiber (registers, guest frames, TEB fields); a guest access violation
+# (continued, and an __except block) and C++ exceptions in a fiber; the
+# watchdog's import call per fiber; DeleteFiber freeing both stacks; a
+# fiber ending its thread; host stack sizes, and those of suspended fibers
+# freed when their thread ends; the x87 CW and MXCSR with and without
+# FIBER_FLAG_FLOAT_SWITCH. Built as lifted code is. Run on arm64 macOS;
+# the x86-64 switch was checked under Rosetta only.
+add_executable(fiber_test fiber_test.cpp fiber_test_regs.S)
+target_link_libraries(fiber_test PRIVATE recomp_runtime)
+target_compile_options(fiber_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-O2 -fno-strict-aliasing
+                       -fnon-call-exceptions ${RECOMP_FAULT_FRAME_FLAGS}>)
+add_test(NAME fibers COMMAND fiber_test ${CMAKE_CURRENT_BINARY_DIR})
+# profile_test: initialization files as the profile functions read and
+# write them (runtime/hle/profile.h): lookups, enumerations, buffer
+# truncation, GetPrivateProfileInt's numbers, edits, encodings; portable.
+add_executable(profile_test profile_test.cpp ${PROJECT_SOURCE_DIR}/src/runtime/hle/profile.cpp)
+target_include_directories(profile_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(profile_test PRIVATE cxx_std_20)
+add_test(NAME profile COMMAND profile_test)
+# mod_imports_test: Win32 calls of DLLs loaded into a game, driven as
+# lifted code calls imports: the profile functions on files of a fake
+# install (overlay writes, the Windows directory, missing files and
+# directories, Unicode files, a redirected file), window subclassing with
+# SetWindowLongW and CallWindowProcW, VirtualQuery and VirtualProtect on a
+# lifted DLL's code, IsBadReadPtr on a non-fiber thread's FiberData,
+# GetModuleHandleEx, FindFirstFileEx, AllocConsole and ReadConsoleW. Its
+# files are written into the build tree; portable.
+add_executable(mod_imports_test mod_imports_test.cpp)
+target_link_libraries(mod_imports_test PRIVATE recomp_runtime)
+add_test(NAME mod_imports COMMAND mod_imports_test ${CMAKE_CURRENT_BINARY_DIR})
 # buffer_contents_test: versions of Direct3D buffer contents
 # (runtime/hle/buffer_contents.h: locks, unlocks, rewritten buffers);
 # portable.

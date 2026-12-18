@@ -14,6 +14,11 @@
 namespace recomp {
 
 inline constexpr uint32_t kGuestPid = 0x1000;
+// The end of a 32-bit SEH chain (NT_TIB's ExceptionList, fs:[0]).
+inline constexpr uint32_t kSehChainEnd = 0xFFFFFFFF;
+// The x87 control word Windows gives a new thread: 53-bit precision, round
+// to nearest, every exception masked.
+inline constexpr uint16_t kThreadFpuControlWord = 0x027F;
 // Where the game believes it is installed (GameConfig::guest_dir) and the
 // full guest path of its EXE.
 const std::string& GuestGameDir();
@@ -32,6 +37,11 @@ uint32_t NewThread(uint64_t stack, gaddr entry, uint64_t param, bool suspended, 
 // Waits for the thread behind handle h to finish: its exit code, or false
 // if h is not a thread.
 bool JoinThread(uint32_t h, uint32_t* exit_code);
+// Called on a guest thread whose start routine has finished (returned or
+// exited), before its waiters are released: its converted fiber, if it
+// became one, can never run again (DeleteFiber of it from another thread
+// then frees it). kernel32_fiber.cpp.
+void FibersThreadFinished();
 // Runs the user APCs queued for the calling guest thread (ReadFileEx
 // completion routines); false if there were none. Alertable waits call it.
 bool RunUserApcs(Ctx& c);
@@ -108,9 +118,14 @@ bool CloseHandleValue(uint32_t h);
 // install. kWrite always gives the overlay path (creating the overlay's
 // parent directories when the guest can see that directory); kUpdate also
 // copies an install-only file into the overlay first (open for update).
+// kRead first takes the file GameConfig::read_redirect names instead, if
+// any (ReadGuestPath).
 enum class PathAccess { kRead, kWrite, kUpdate };
 std::string HostPath(const std::string& guest_path,
                      PathAccess access = PathAccess::kRead);
+// The absolute guest path a read of guest_path goes to: itself, or the
+// file GameConfig::read_redirect names instead.
+std::string ReadGuestPath(const std::string& guest_path);
 // A Unicode path (W functions, UTF-8 APIs) as the guest's narrow
 // Windows-1252 path, the form HostPath takes; fatal for a character
 // outside Windows-1252.
