@@ -86,6 +86,7 @@
 #include "runtime/gfx/metal_prelude.h"
 #include "runtime/gfx/auto_hdr.h"
 #include "runtime/gfx/depth_clear.h"
+#include "runtime/gfx/drs_control.h"
 #include "runtime/gfx/output_curve.h"
 #include "runtime/gfx/rcas.h"
 #include "runtime/gfx/reversed_z.h"
@@ -813,15 +814,11 @@ class MetalDevice final : public Device {
           std::fprintf(stderr, "gfx: %dx%d render targets made %dx%d\n", rb.w, rb.h, rb.w * rb.k, rb.h * rb.k);
       }
       if (const char* r = std::getenv("RECOMP_RENDER_SCALE"))
-        render_scale_ = std::clamp(float(std::atof(r)), 0.25f, 1.0f);
-      drs_max_scale_ = render_scale_;
+        requested_render_scale_ = std::clamp(float(std::atof(r)), 0.25f, 1.0f);
+      render_scale_ = requested_render_scale_;
       if (const char* drs = std::getenv("RECOMP_DRS_TARGET_FPS")) {
         const int fps = std::atoi(drs);
-        if (fps >= 30 && fps <= 240) {
-          drs_target_fps_ = fps;
-          std::fprintf(stderr, "gfx: dynamic resolution scaling targeting %d fps (max scale %.2f)\n",
-                       drs_target_fps_, drs_max_scale_);
-        }
+        if (fps >= 30 && fps <= 240) drs_target_fps_ = fps;
       }
       if (const char* lb = std::getenv("RECOMP_LOD_BIAS")) {
         lod_bias_override_ = std::clamp(float(std::atof(lb)), -2.0f, 2.0f);
@@ -836,6 +833,17 @@ class MetalDevice final : public Device {
         }
       }
       if (upscaler_ == Upscaler::Smaa || upscaler_ == Upscaler::Taa) render_scale_ = 1.0f;  // antialiasing only
+      drs_min_scale_ = 0.50f;
+      drs_max_scale_ = render_scale_;
+      drs_.Configure(drs_min_scale_, drs_max_scale_, render_scale_);
+      if (drs_target_fps_ > 0) {
+        if (drs_.tiers.size() <= 1)
+          std::fprintf(stderr, "gfx: dynamic resolution scaling fixed at %.2f (no lower supported tier)\n",
+                       drs_max_scale_);
+        else
+          std::fprintf(stderr, "gfx: dynamic resolution scaling targeting %d fps (%zu tiers, %.2f..%.2f)\n",
+                       drs_target_fps_, drs_.tiers.size(), drs_.tiers.front(), drs_.tiers.back());
+      }
       if (upscaler_ != Upscaler::Off)
         std::fprintf(stderr, "gfx: scene at %.2f of the back buffer, then %s\n", render_scale_,
                      upscaler_ == Upscaler::MetalFX ? "MetalFX (temporal)"
@@ -1793,6 +1801,7 @@ class MetalDevice final : public Device {
                                        clear_rgba_[3]);
       if (flags & 2) clear_depth_ = z;
       if (flags & 4) clear_stencil_ = uint8_t(stencil);
+      if (pass_.low && (flags & 1) != 0) low_color_full_overwrite_ = true;
       clear_flags_ |= flags & 7;
       return;
     }
@@ -3619,8 +3628,10 @@ class MetalDevice final : public Device {
   // back buffer.
   void AfterDraw() {
     if (pass_.low && viewport_.x == 0 && viewport_.y == 0 && int(viewport_.width) >= bb_w_ &&
-        int(viewport_.height) >= bb_h_)
+        int(viewport_.height) >= bb_h_) {
+      if (!rs_[27] && (rs_[168] & 0xF) == 0xF) low_color_full_overwrite_ = true;
       Composite();
+    }
   }
 
   // ---- ray tracing (SetRayTracing, gfx/rt_scene.h)
@@ -5873,7 +5884,8 @@ class MetalDevice final : public Device {
         }
         fx_reactive_ = tex(MTLPixelFormatR8Unorm, iw, ih,
                            MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | reactive_usage);
-        fx_prev_low_ = tex(MTLPixelFormatBGRA8Unorm, iw, ih, MTLTextureUsageShaderRead);
+        fx_prev_low_ = tex(MTLPixelFormatBGRA8Unorm, iw, ih,
+                           MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
       }
       // Sharpened, MetalFX writes fx_out_ and RCAS reads it into the back
       // buffer.
@@ -6279,6 +6291,9 @@ void main() {
       __unsafe_unretained id<MTLDepthStencilState> ds = depth_copy_ds_;
       __unsafe_unretained id<MTLFXTemporalScaler> sc = scaler_;
       const bool has_prev = fx_have_prev_low_ && !reset;
+      const bool can_rotate = !FullSizeScene() && low_color_full_overwrite_ && low_color_ && prev_low &&
+                              low_color_.width == prev_low.width && low_color_.height == prev_low.height &&
+                              low_color_.pixelFormat == prev_low.pixelFormat;
       fx_have_prev_low_ = react != nil && prev_low != nil;
       const float jx = jitter_[0] * jitter_sign_[0], jy = jitter_[1] * jitter_sign_[1];
       const float mvs = mv_sign_;
@@ -6393,7 +6408,7 @@ void main() {
         sc.reset = reset;
         [sc encodeToCommandBuffer:cmd_];
         TimedMarkerAfter(cmd_, "metalfx upscale", out, gp_scratch_);
-        if (prev_low) {
+        if (prev_low && !can_rotate) {
           id<MTLBlitCommandEncoder> pbl = [cmd_ blitCommandEncoder];
           [pbl copyFromTexture:low toTexture:prev_low];
           [pbl endEncoding];
@@ -6404,6 +6419,7 @@ void main() {
         [bl copyFromTexture:out toTexture:back];
         [bl endEncoding];
       });
+      if (can_rotate) std::swap(low_color_, fx_prev_low_);
     } else if (upscaler_ == Upscaler::MetalFXSpatial && EnsureSpatial()) {
       // SMAA at the internal resolution, then the spatial upscale.
       SmaaEncode(low, spatial_in_);
@@ -6644,7 +6660,7 @@ void main() {
             (unsigned long long)cam_vote_.rejected(), cam_vote_.worst());
     }
     cam_vote_.Reset();
-    frame_scene_ = composited_ = false;
+    frame_scene_ = composited_ = low_color_full_overwrite_ = false;
     scene_depth_ = nil;
     // Scale-aware Halton jitter phase count per Apple's MetalFX guide:
     // ceil(8 * (output / input)^2) -> 8 at 100%, 18 at 67%, 24 at 58%, 32 at 50%.
@@ -6659,38 +6675,22 @@ void main() {
   }
 
   // Dynamic resolution scaling (RECOMP_DRS_TARGET_FPS): steps render_scale_
-  // cleanly across discrete tiers between frames using GPU frame-time feedback.
+  // cleanly across discrete hardware-supported tiers using completed pure GPU
+  // scene duration tagged by frame serial (never CPU stalls or display waits).
   void UpdateDynamicResolution() {
     if (drs_target_fps_ <= 0 || (upscaler_ != Upscaler::MetalFX && upscaler_ != Upscaler::Denoise)) return;
-    const double gpu_ms = pace_->last_gpu_ms.load(std::memory_order_relaxed);
-    if (!(gpu_ms > 0.1)) return;
-    drs_ema_ms_ = drs_ema_ms_ <= 0.0 ? gpu_ms : drs_ema_ms_ * 0.85 + gpu_ms * 0.15;
-    const double budget_ms = 0.85 * (1000.0 / double(drs_target_fps_));
-    static constexpr float kTiers[] = {0.55f, 0.65f, 0.75f, 0.85f, 1.0f};
-    int cur_tier = 0;
-    for (int i = 0; i < 5; i++) {
-      if (kTiers[i] <= drs_max_scale_ + 0.01f && std::fabs(kTiers[i] - render_scale_) < 0.04f) cur_tier = i;
+    double gpu_ms = 0.0;
+    uint64_t sample_serial = 0;
+    {
+      std::lock_guard<std::mutex> l(pace_->mu);
+      gpu_ms = pace_->drs_gpu_ms;
+      sample_serial = pace_->drs_gpu_serial;
     }
-    int max_tier = 0;
-    for (int i = 0; i < 5; i++)
-      if (kTiers[i] <= drs_max_scale_ + 0.01f) max_tier = i;
-    int next_tier = cur_tier;
-    if (drs_ema_ms_ > budget_ms * 1.08) {
-      drs_over_++;
-      drs_under_ = 0;
-      if (drs_over_ >= 12 && cur_tier > 0) next_tier = cur_tier - 1;
-    } else if (drs_ema_ms_ < budget_ms * 0.72) {
-      drs_under_++;
-      drs_over_ = 0;
-      if (drs_under_ >= 60 && cur_tier < max_tier) next_tier = cur_tier + 1;
-    } else {
-      drs_over_ = 0;
-      drs_under_ = 0;
-    }
-    if (next_tier == cur_tier) return;
-    drs_over_ = drs_under_ = 0;
-    const float new_scale = std::min(kTiers[next_tier], drs_max_scale_);
+    float new_scale = render_scale_;
+    if (!drs_.Step(sample_serial, gpu_ms, drs_target_fps_, &new_scale)) return;
     ResizeSceneTargetsForScale(new_scale);
+    std::fprintf(stderr, "gfx: DRS adjusted scale to %.2f (GPU %.1f ms, target %d fps)\n", render_scale_,
+                 drs_.ema_ms, drs_target_fps_);
   }
 
   void ResizeSceneTargetsForScale(float new_scale) {
@@ -6730,8 +6730,6 @@ void main() {
     fx_reset_ = true;
     fx_have_prev_low_ = false;
     BindTarget();
-    std::fprintf(stderr, "gfx: DRS adjusted scale to %.2f (GPU %.1f ms, target %d fps)\n", render_scale_,
-                 drs_ema_ms_, drs_target_fps_);
   }
 
   // ---- MetalFX's denoiser of the lit scene (rt_denoise.h)
@@ -6802,16 +6800,24 @@ void main() {
                        ? upscaler_
                        : Upscaler::Taa;
     upscaler_ = Upscaler::Denoise;
-    // Allow MetalFX Temporal Denoised Scaler to denoise AND upscale together
-    // when RECOMP_RENDER_SCALE < 1 (clamped to the device's supported scale range).
+    // Honor the user's requested RECOMP_RENDER_SCALE (not the TAA/SMAA forced
+    // 1.0), clamped to the denoiser's hardware bounds, and resize any
+    // already-created scene targets immediately so dimensions match.
     const float min_r = hi > 1.0f ? (1.0f / hi) : 1.0f;
     const float max_r = lo > 0.0f ? std::min(1.0f / lo, 1.0f) : 1.0f;
-    render_scale_ = std::clamp(render_scale_, min_r, max_r);
+    const float target_scale = std::clamp(requested_render_scale_, min_r, max_r);
+    if (std::fabs(target_scale - render_scale_) >= 0.01f)
+      ResizeSceneTargetsForScale(target_scale);
+    else
+      render_scale_ = target_scale;
+    drs_min_scale_ = min_r;
     drs_max_scale_ = render_scale_;
+    drs_.Configure(drs_min_scale_, drs_max_scale_, render_scale_);
+    drs_.ResetSamples();
     dn_on_ = true;
     std::fprintf(stderr,
-                 "gfx: MetalFX's denoiser on the lit scene before post-processing (render scale %.2f, supported %.3g-%.3g)\n",
-                 render_scale_, lo, hi);
+                 "gfx: MetalFX's denoiser on the lit scene before post-processing (render scale %.2f, requested %.2f, supported %.3g-%.3g)\n",
+                 render_scale_, requested_render_scale_, lo, hi);
   }
 
   // The denoiser stops for good (why on stderr and in the perf stats): the
@@ -6822,8 +6828,17 @@ void main() {
     dn_on_ = false;
     dn_why_ = why;
     upscaler_ = dn_fallback_;
-    std::fprintf(stderr, "gfx: MetalFX's denoiser is off: %s; %s instead\n", why,
-                 upscaler_ == Upscaler::Taa ? "TAA" : upscaler_ == Upscaler::Smaa ? "SMAA" : "no anti-aliasing");
+    const float restored = (upscaler_ == Upscaler::Smaa || upscaler_ == Upscaler::Taa || upscaler_ == Upscaler::Off)
+                               ? 1.0f
+                               : requested_render_scale_;
+    drs_min_scale_ = 0.50f;
+    drs_max_scale_ = restored;
+    ResizeSceneTargetsForScale(restored);
+    drs_.Configure(drs_min_scale_, drs_max_scale_, render_scale_);
+    drs_.ResetSamples();
+    std::fprintf(stderr, "gfx: MetalFX's denoiser is off: %s; %s instead (render scale %.2f)\n", why,
+                 upscaler_ == Upscaler::Taa ? "TAA" : upscaler_ == Upscaler::Smaa ? "SMAA" : "no anti-aliasing",
+                 render_scale_);
   }
 
   // A draw of a shader SetRayDenoise took: the lighting pass's first of the
@@ -6962,6 +6977,7 @@ void main() {
       [e endEncoding];
       dn->EncodeMasks(cmd_, set, depth, hit, counts, 0, !f.reset);
       RtDenoiser::EncodeDenoise(cmd_, set, color, out, f);
+      TimedMarkerAfter(cmd_, "metalfx denoise", out, gp_scratch_);
     });
     // When upscaling (out_w != w), keep `t`'s original internal-res texture so
     // DenoiseEndFrame restores it before next frame's lighting pass renders at
@@ -7948,8 +7964,10 @@ void main() {
     id<MTLCommandBuffer> uploads = upload_cb_ ?: split_upload_cb_;
     if (upload_cb_) [upload_cb_ commit];
     id<MTLCommandBuffer> render_cb = split_render_cb_;
+    id<MTLCommandBuffer> fg_cb = split_fg_cb_;
     split_upload_cb_ = nil;
     split_render_cb_ = nil;
+    split_fg_cb_ = nil;
     const bool has_drawable = frame_drawable_;
     frame_drawable_ = false;
     std::shared_ptr<PaceState> pace = pace_;
@@ -7959,13 +7977,27 @@ void main() {
     PassTimes* pt = gp_on_ ? &gp_[gp_slot_] : nullptr;
     gp_slot_ = (gp_slot_ + 1) % gp_.size();
     [cmd_ addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-      // The GPU's busy time for the frame's work (its uploads and split scene
-      // command buffer included): the part of each command buffer's span not
-      // already counted, so overlapping spans are not counted twice.
+      // The GPU's busy time for the frame's work (its uploads, split scene
+      // command buffer, and optional Frame Interpolation buffer included):
+      // the part of each command buffer's span not already counted, so
+      // overlapping spans are not counted twice.
       double t = 0.0;
       if (uploads) t += BusyTime(uploads.GPUStartTime, uploads.GPUEndTime);
       if (render_cb) t += BusyTime(render_cb.GPUStartTime, render_cb.GPUEndTime);
+      if (fg_cb) t += BusyTime(fg_cb.GPUStartTime, fg_cb.GPUEndTime);
       t += BusyTime(cb.GPUStartTime, cb.GPUEndTime);
+      // Pure GPU scene duration for DRS (excludes CPU record time,
+      // command-buffer queue wait, and drawable presentation wait).
+      double drs_gpu_s = 0.0;
+      if (render_cb && render_cb.GPUStartTime > 0.0 && render_cb.GPUEndTime > render_cb.GPUStartTime) {
+        drs_gpu_s = render_cb.GPUEndTime - render_cb.GPUStartTime;
+        if (uploads && uploads.GPUStartTime > 0.0 && uploads.GPUEndTime > uploads.GPUStartTime &&
+            uploads.GPUStartTime < render_cb.GPUStartTime) {
+          drs_gpu_s += std::min(uploads.GPUEndTime, render_cb.GPUStartTime) - uploads.GPUStartTime;
+        }
+      } else if (cb.GPUStartTime > 0.0 && cb.GPUEndTime > cb.GPUStartTime) {
+        drs_gpu_s = cb.GPUEndTime - cb.GPUStartTime;
+      }
       // The frame log's "g": a presented frame's, with the busy time of the
       // parts a readback cut off before it, as its "q" line has their
       // passes (ReportPassTimes); the start and end are this command
@@ -7996,6 +8028,8 @@ void main() {
             render_cb && render_cb.GPUEndTime > 0.0 ? render_cb.GPUEndTime : cb.GPUEndTime;
         if (presented && frame_start_t > 0.0 && scene_end > frame_start_t)
           pace->NoteWork(scene_end - frame_start_t);
+        if (presented && drs_gpu_s > 0.0)
+          pace->NoteDrsGpu(drs_gpu_s, serial);
       }
       pace->cv.notify_all();
     }];
@@ -9673,15 +9707,19 @@ void main() {
     if (cmd_) {
       [cmd_ commit];
       split_render_cb_ = cmd_;
-      cmd_ = [queue_ commandBuffer];
-      [cmd_ enqueue];
+      cmd_ = nil;
     }
-    // MetalFX Frame Interpolation (RECOMP_FRAME_GEN=1, macOS 26+): generate and
-    // present an intermediate frame between the previous scene and this one,
-    // using `front` (backbuffer + HUD) with uiTextureComposited=YES so HUD stays crisp.
+    // MetalFX Frame Interpolation (RECOMP_FRAME_GEN=1, macOS 26+):
+    // Enqueue and commit `fg_cb` BEFORE creating/enqueuing the real
+    // presentation command buffer `cmd_` so Metal strictly executes:
+    //   1. split_render_cb_ (writes fg_scene_)
+    //   2. fg_cb (reads fg_prev_scene_ + fg_scene_, presents interpolated frame)
+    //   3. cmd_ (copies fg_scene_ -> fg_prev_scene_, presents real frame)
     bool fg_presented = false;
+    bool fg_update_history = false;
     if (frame_gen_ && fg_enc_ready_ && !link_on_) {
       fg_enc_ready_ = false;
+      fg_update_history = true;
       fg_pace_dt_ = fg_pace_dt_ > 0.0 ? (fg_pace_dt_ * 0.85 + double(fg_enc_dt_) * 0.15) : double(fg_enc_dt_);
       const bool can_interp = fg_enc_have_prev_ && !fg_enc_reset_ && fg_enc_depth_ && fg_enc_motion_ &&
                               fg_scene_ && fg_prev_scene_ &&
@@ -9736,20 +9774,28 @@ void main() {
               DrawQuad(fe, MTLPixelFormatBGRA8Unorm, fg_out_, 0, float(bw), float(bh), {0, 0, bw, bh},
                        float(pw), float(ph), fr, !fsame, output_curve_);
             [fe endEncoding];
+            [fg_drawable addPresentedHandler:^(id<MTLDrawable> shown_fg) {
+              FrameLogLine("sg %.4f", shown_fg.presentedTime);
+            }];
             [fg_cb presentDrawable:fg_drawable];
             [fg_cb commit];
+            split_fg_cb_ = fg_cb;
             fg_presented = true;
           }
         }
 #endif
       }
-      if (fg_scene_ && fg_prev_scene_ && fg_scene_.width == fg_prev_scene_.width &&
-          fg_scene_.height == fg_prev_scene_.height) {
-        id<MTLBlitCommandEncoder> pbl = [cmd_ blitCommandEncoder];
-        [pbl copyFromTexture:fg_scene_ toTexture:fg_prev_scene_];
-        [pbl endEncoding];
-        fg_enc_have_prev_ = true;
-      }
+    }
+    if (!cmd_) {
+      cmd_ = [queue_ commandBuffer];
+      [cmd_ enqueue];
+    }
+    if (fg_update_history && fg_scene_ && fg_prev_scene_ && fg_scene_.width == fg_prev_scene_.width &&
+        fg_scene_.height == fg_prev_scene_.height) {
+      id<MTLBlitCommandEncoder> pbl = [cmd_ blitCommandEncoder];
+      [pbl copyFromTexture:fg_scene_ toTexture:fg_prev_scene_];
+      [pbl endEncoding];
+      fg_enc_have_prev_ = true;
     }
     id<CAMetalDrawable> drawable = nil;
     // (For the perf line: how long the encoding thread waits here.)
@@ -10576,6 +10622,7 @@ void main() {
   uint64_t rt_epoch_seq_ = 0;
   bool capture_failed_ = false;  // a capture variant failed (CaptureFailed)
   uint32_t rt_types_seen_ = 0;
+  float requested_render_scale_ = 1.0f;
   float render_scale_ = 1.0f;
   id<MTLLibrary> internal_lib_ = nil;
   id<MTLDepthStencilState> depth_copy_ds_ = nil;
@@ -10589,6 +10636,7 @@ void main() {
   id<MTLTexture> low_color_ = nil;  // the composite at the internal resolution
   bool frame_scene_ = false;        // a scene buffer drawn to this frame
   bool composited_ = false;         // and upscaled to the back buffer
+  bool low_color_full_overwrite_ = false;
   // What BindTarget chose by (EnsureTarget): serial_ (0: no frame open),
   // frame_scene_ and composited_ then.
   uint64_t bound_serial_ = 0;
@@ -10613,9 +10661,9 @@ void main() {
   bool fx_have_prev_low_ = false, fx_output_res_mv_ = false;
   id<MTLRenderPipelineState> motion_pipe_ = nil, motion_reactive_pipe_ = nil, depth_reactive_pipe_ = nil;
   id<MTLComputePipelineState> motion_hi_pipe_ = nil;
-  int drs_target_fps_ = 0, drs_over_ = 0, drs_under_ = 0;
-  float drs_max_scale_ = 1.0f;
-  double drs_ema_ms_ = 0.0;
+  int drs_target_fps_ = 0;
+  float drs_min_scale_ = 0.50f, drs_max_scale_ = 1.0f;
+  DrsController drs_;
   float lod_bias_override_ = 0.0f;
   bool has_lod_bias_override_ = false;
   // MetalFX denoiser upscaling swap tracking & Frame Interpolation (macOS 26+).
@@ -10967,6 +11015,8 @@ void main() {
     int heavy_cooldown = 0;  // frames remaining with 3-deep display pipelining under heavy load
     bool closed = false;
     std::atomic<double> last_gpu_ms{0.0};
+    double drs_gpu_ms = 0.0;
+    uint64_t drs_gpu_serial = 0;
 
     void NoteWork(double s) {
       if (!(s > 0.0 && s < 0.2)) return;
@@ -10974,6 +11024,12 @@ void main() {
       work_idx = (work_idx + 1) & 15;
       if (work_count < 16) work_count++;
       last_gpu_ms.store(s * 1e3, std::memory_order_relaxed);
+    }
+
+    void NoteDrsGpu(double gpu_s, uint64_t serial) {
+      if (!(gpu_s > 0.0001 && gpu_s < 0.5) || serial <= drs_gpu_serial) return;
+      drs_gpu_ms = gpu_s * 1e3;
+      drs_gpu_serial = serial;
     }
 
     double PeakWork() const {
@@ -11073,6 +11129,7 @@ void main() {
   bool frame_drawable_ = false; // encoding thread: this frame showed a drawable
   id<MTLCommandBuffer> split_upload_cb_ = nil;  // encoding thread: committed before nextDrawable
   id<MTLCommandBuffer> split_render_cb_ = nil;  // encoding thread: committed before nextDrawable
+  id<MTLCommandBuffer> split_fg_cb_ = nil;      // encoding thread: MetalFX frame interpolator buffer
   double frame_start_t_ = 0.0;  // CACurrentMediaTime() when the open frame started
   std::atomic<double> last_pace_return_t_{0.0};
   std::shared_ptr<PaceState> pace_ = std::make_shared<PaceState>();

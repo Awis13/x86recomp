@@ -24,6 +24,12 @@ add_executable(depth_clear_test depth_clear_test.cpp)
 target_include_directories(depth_clear_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
 add_test(NAME depth_clear COMMAND depth_clear_test)
 
+# drs_control_test: DRS tier construction, serial gating, overload/recovery.
+add_executable(drs_control_test drs_control_test.cpp)
+target_include_directories(drs_control_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_compile_features(drs_control_test PRIVATE cxx_std_20)
+add_test(NAME drs_control COMMAND drs_control_test)
+
 # xlive_net_test: system link's parts without sockets (hle/xlive_net.h);
 # portable.
 add_executable(xlive_net_test xlive_net_test.cpp)
