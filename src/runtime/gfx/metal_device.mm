@@ -6960,7 +6960,7 @@ void main() {
       [e setFragmentBytes:mm.v length:sizeof mm.v atIndex:0];
       [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
       [e endEncoding];
-      dn->EncodeMasks(cmd_, set, depth, hit, counts, 0);
+      dn->EncodeMasks(cmd_, set, depth, hit, counts, 0, !f.reset);
       RtDenoiser::EncodeDenoise(cmd_, set, color, out, f);
     });
     // When upscaling (out_w != w), keep `t`'s original internal-res texture so
@@ -9679,8 +9679,10 @@ void main() {
     // MetalFX Frame Interpolation (RECOMP_FRAME_GEN=1, macOS 26+): generate and
     // present an intermediate frame between the previous scene and this one,
     // using `front` (backbuffer + HUD) with uiTextureComposited=YES so HUD stays crisp.
+    bool fg_presented = false;
     if (frame_gen_ && fg_enc_ready_ && !link_on_) {
       fg_enc_ready_ = false;
+      fg_pace_dt_ = fg_pace_dt_ > 0.0 ? (fg_pace_dt_ * 0.85 + double(fg_enc_dt_) * 0.15) : double(fg_enc_dt_);
       const bool can_interp = fg_enc_have_prev_ && !fg_enc_reset_ && fg_enc_depth_ && fg_enc_motion_ &&
                               fg_scene_ && fg_prev_scene_ &&
                               EnsureFrameInterpolator(fg_enc_depth_.width, fg_enc_depth_.height, NSUInteger(bw),
@@ -9736,6 +9738,7 @@ void main() {
             [fe endEncoding];
             [fg_cb presentDrawable:fg_drawable];
             [fg_cb commit];
+            fg_presented = true;
           }
         }
 #endif
@@ -9835,12 +9838,16 @@ void main() {
       st->shown.push_back(t);
       if (t_present > 0 && t > t_present) st->latency.push_back((t - t_present) * 1e3);
     }];
-    // On high-refresh VRR displays (ProMotion >= 90 Hz) with vsync, ask for
-    // 0.9 of the fastest refresh period so each frame presents as soon as
-    // ready without risking a VBlank skip from display-clock drift. On fixed
-    // 60 Hz displays, displaySyncEnabled already paces cleanly to VBlank.
+    // When Frame Interpolation just presented an interpolated frame, space the
+    // real frame by ~half a render interval so the two frames land evenly on
+    // screen instead of alternating back-to-back (eliminating the Frame
+    // Interval sawtooth). Otherwise on high-refresh VRR displays (ProMotion >=
+    // 90 Hz) with vsync, ask for 0.9 of the fastest refresh period.
     const double min_dur = MinFrameDuration();
-    if (vsync_ && !link_on_ && min_dur < 0.012)
+    if (fg_presented && !link_on_) {
+      const double half_dt = std::clamp(fg_pace_dt_ * 0.48, std::max(min_dur * 0.9, 0.004), 0.030);
+      [cmd_ presentDrawable:drawable afterMinimumDuration:half_dt];
+    } else if (vsync_ && !link_on_ && min_dur < 0.012)
       [cmd_ presentDrawable:drawable afterMinimumDuration:min_dur * 0.9];
     else
       [cmd_ presentDrawable:drawable];
@@ -10619,7 +10626,7 @@ void main() {
   const void* fg_coupled_scaler_ = nullptr;
   id<MTLTexture> fg_scene_ = nil, fg_prev_scene_ = nil, fg_out_ = nil;
   id<MTLTexture> fg_depth_ = nil, fg_motion_ = nil;
-  double fg_last_t_ = 0.0;
+  double fg_last_t_ = 0.0, fg_pace_dt_ = 0.0;
   __unsafe_unretained id<MTLTexture> fg_enc_depth_ = nil, fg_enc_motion_ = nil;
   __unsafe_unretained id fg_enc_scaler_ = nil;
   simd_float4x4 fg_enc_view_{}, fg_enc_proj_{};

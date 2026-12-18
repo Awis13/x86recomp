@@ -124,8 +124,8 @@ class RtDenoiser {
     // targets the backend draws.
     __unsafe_unretained id<MTLTexture> motion = nil, depth = nil;
     // The guides and masks (the kernels'), and the depth at the guides.
-    __unsafe_unretained id<MTLTexture> albedo = nil, normal = nil, roughness = nil, specular = nil, hit = nil,
-                                       reactive = nil, depth_lit = nil;
+    __unsafe_unretained id<MTLTexture> albedo = nil, prev_albedo = nil, normal = nil, roughness = nil, specular = nil,
+                                       hit = nil, reactive = nil, depth_lit = nil;
     uint32_t w = 0, h = 0;
     uint32_t out_w = 0, out_h = 0;
     bool hit_on = false;
@@ -166,7 +166,7 @@ class RtDenoiser {
   // none traced this frame), the reactive pixels added to the 32-bit count
   // at `counts` + `offset`.
   void EncodeMasks(id<MTLCommandBuffer> cmd, const Set& s, id<MTLTexture> depth, id<MTLTexture> hit,
-                   id<MTLBuffer> counts, size_t offset) const;
+                   id<MTLBuffer> counts, size_t offset, bool has_prev = false) const;
   // The denoise of `color` (Ensure's format and size, ColorUsage) into
   // `out` (NewOutput's), with the set's motion, depth, guides and masks.
   static void EncodeDenoise(id<MTLCommandBuffer> cmd, const Set& s, id<MTLTexture> color, id<MTLTexture> out,
@@ -177,8 +177,8 @@ class RtDenoiser {
   id<MTLComputePipelineState> guide_pipe_ = nil, mask_pipe_ = nil;
   // The set's owners.
   id scaler_ = nil;
-  id<MTLTexture> motion_ = nil, depth_ = nil, albedo_ = nil, normal_ = nil, roughness_ = nil, specular_ = nil,
-                 hit_ = nil, reactive_ = nil, depth_lit_ = nil;
+  id<MTLTexture> motion_ = nil, depth_ = nil, albedo_ = nil, prev_albedo_ = nil, normal_ = nil, roughness_ = nil,
+                 specular_ = nil, hit_ = nil, reactive_ = nil, depth_lit_ = nil;
   Set set_;
   MTLPixelFormat color_ = MTLPixelFormatInvalid;
   MTLTextureUsage color_usage_ = 0, output_usage_ = 0;
