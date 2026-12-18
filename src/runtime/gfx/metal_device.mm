@@ -1564,6 +1564,7 @@ class MetalDevice final : public Device {
       current_depth_ = 0;
       BindTarget();
     }
+    DropDepthProxies(it->second.tex);
     Keep(it->second.tex);
     depths_.erase(it);
   }
@@ -3210,7 +3211,8 @@ class MetalDevice final : public Device {
     // the first.
     const int pm = vs.position_matrix;
     const float(*matrix)[4] = pm >= 0 && pm <= 252 && d.vs_float ? d.vs_float + pm : nullptr;
-    jitter_draw_ = Temporal() && pass_.scene && !pass_.low && MetalJitteredDraw(rs_[7], rs_[14], count, matrix);
+    jitter_draw_ = Temporal() && pass_.scene && !pass_.low && !(upscaler_ == Upscaler::Denoise && dn_done_) &&
+                   MetalJitteredDraw(rs_[7], rs_[14], count, matrix);
     if (jitter_draw_ && rs_[14] && count > 4 && !have_vp_ && d.vs_float) {
       if (cam_vote_.Offer(d.vs_float + (rt_world_ >= 0 ? rt_world_ : 0), matrix ? matrix : d.vs_float + 8)) TakeCamera();
       if (!scene_depth_) scene_depth_ = pass_.depth;
@@ -5645,11 +5647,22 @@ class MetalDevice final : public Device {
     });
   }
 
+  // Drops cached full-size depth proxies for a scaled depth buffer being
+  // destroyed or resized (preventing leaks and stale pointer reuse).
+  void DropDepthProxies(id<MTLTexture> src) {
+    if (!src) return;
+    auto it = depth_proxies_.find((__bridge void*)src);
+    if (it == depth_proxies_.end()) return;
+    for (DepthCopy& c : it->second) Keep(c.tex);
+    depth_proxies_.erase(it);
+  }
+
   // A full-size copy (w x h) of depth buffer `src` at the internal
-  // resolution, kept per size, copied once a frame (when first wanted:
-  // after the scene). From BeginPassEncoder: no encoder is open.
-  id<MTLTexture> DepthProxy(id<MTLTexture> src, NSUInteger w, NSUInteger h, bool skip_copy = false,
-                            bool* skipped_copy = nullptr) {
+  // resolution, kept per size, refreshed whenever `src` was modified
+  // (`src_version` advanced) or a new frame started. From BeginPassEncoder:
+  // no encoder is open.
+  id<MTLTexture> DepthProxy(id<MTLTexture> src, uint64_t src_version, NSUInteger w, NSUInteger h,
+                            bool skip_copy = false, bool* skipped_copy = nullptr) {
     std::vector<DepthCopy>& sizes = depth_proxies_[(__bridge void*)src];
     auto px = std::find_if(sizes.begin(), sizes.end(),
                            [&](const DepthCopy& c) { return c.tex.width == w && c.tex.height == h; });
@@ -5660,10 +5673,11 @@ class MetalDevice final : public Device {
                                                                                 mipmapped:NO];
       td.storageMode = MTLStorageModePrivate;
       td.usage = MTLTextureUsageRenderTarget;
-      px = sizes.insert(sizes.end(), DepthCopy{[dev_ newTextureWithDescriptor:td], 0});
+      px = sizes.insert(sizes.end(), DepthCopy{[dev_ newTextureWithDescriptor:td], 0, 0});
     }
-    if (px->frame != serial_) {
+    if (px->frame != serial_ || px->version != src_version) {
       px->frame = serial_;
+      px->version = src_version;
       if (skip_copy) {
         if (skipped_copy) *skipped_copy = true;
       } else {
@@ -6700,10 +6714,12 @@ void main() {
       if (int(d.tex.width) == rw && int(d.tex.height) == rh) continue;
       Depth fresh = NewDepth(rw, rh, d.fmt, true);
       if (!fresh.tex) continue;
+      DropDepthProxies(d.tex);
       Keep(d.tex);
       d.tex = fresh.tex;
       d.stencil = fresh.stencil;
       d.bias_scale = fresh.bias_scale;
+      d.version++;
       for (auto& [tid, t] : textures_) {
         if (t.depth == did) {
           t.tex = d.tex;
@@ -7023,6 +7039,7 @@ void main() {
     bool scene = false;
     WDepth wd;            // the projection draws from w use (reversed_z.h)
     uint64_t rt_epoch = 0, rt_camera = 0;  // as Tex's (RtNoteWrites)
+    uint64_t version = 1;  // bumped on non-proxy writes so DepthProxy refreshes
   };
   // A texture by id (null if none): through tex_at_, not the map.
   Tex* FindTex(TextureId tid) const { return tid < tex_at_.size() ? tex_at_[tid] : nullptr; }
@@ -8490,13 +8507,17 @@ void main() {
       id<MTLTexture> c0 = pass_.color[0];
       const bool clearing_depth = SkipProxyCopy(depth_clear_, clear_flags_);
       bool skipped_copy = false;
-      pd.depth = DepthProxy(pass_.depth, std::max<NSUInteger>(1, c0.width >> pass_.level[0]),
+      auto dit = depths_.find(pass_.depth_id);
+      const uint64_t dver = dit != depths_.end() ? dit->second.version : 0;
+      pd.depth = DepthProxy(pass_.depth, dver, std::max<NSUInteger>(1, c0.width >> pass_.level[0]),
                             std::max<NSUInteger>(1, c0.height >> pass_.level[0]), clearing_depth, &skipped_copy);
       // CopyDepth also cleared stencil to 0; preserve that when skipping the first-of-frame copy.
       if (skipped_copy && pass_.stencil && !(clear_flags_ & 4)) {
         clear_flags_ |= 4;
         clear_stencil_ = 0;
       }
+    } else if (!bare && pd.depth && pass_.depth_id) {
+      if (auto dit = depths_.find(pass_.depth_id); dit != depths_.end()) dit->second.version++;
     }
     if (bare) pd.depth = nil;
     pd.why = why;
@@ -10554,7 +10575,8 @@ void main() {
   std::unordered_map<NSUInteger, id<MTLRenderPipelineState>> depth_copy_pipes_;
   struct DepthCopy {
     id<MTLTexture> tex = nil;
-    uint64_t frame = 0;  // serial_ of the last copy
+    uint64_t frame = 0;    // serial_ of the last copy
+    uint64_t version = 0;  // Depth::version at the last copy
   };
   std::unordered_map<void*, std::vector<DepthCopy>> depth_proxies_;  // by the scaled depth buffer
   id<MTLTexture> low_color_ = nil;  // the composite at the internal resolution
