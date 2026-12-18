@@ -268,6 +268,24 @@ target_link_libraries(fiber_test PRIVATE recomp_runtime)
 target_compile_options(fiber_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-O2 -fno-strict-aliasing
                        -fnon-call-exceptions ${RECOMP_FAULT_FRAME_FLAGS}>)
 add_test(NAME fibers COMMAND fiber_test ${CMAKE_CURRENT_BINARY_DIR})
+# profile_test: initialization files as the profile functions read and
+# write them (runtime/hle/profile.h): lookups, enumerations, buffer
+# truncation, GetPrivateProfileInt's numbers, edits, encodings; portable.
+add_executable(profile_test profile_test.cpp ${PROJECT_SOURCE_DIR}/src/runtime/hle/profile.cpp)
+target_include_directories(profile_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(profile_test PRIVATE cxx_std_20)
+add_test(NAME profile COMMAND profile_test)
+# mod_imports_test: Win32 calls of DLLs loaded into a game, driven as
+# lifted code calls imports: the profile functions on files of a fake
+# install (overlay writes, the Windows directory, missing files and
+# directories, Unicode files, a redirected file), window subclassing with
+# SetWindowLongW and CallWindowProcW, VirtualQuery and VirtualProtect on a
+# lifted DLL's code, IsBadReadPtr on a non-fiber thread's FiberData,
+# GetModuleHandleEx, FindFirstFileEx, AllocConsole and ReadConsoleW. Its
+# files are written into the build tree; portable.
+add_executable(mod_imports_test mod_imports_test.cpp)
+target_link_libraries(mod_imports_test PRIVATE recomp_runtime)
+add_test(NAME mod_imports COMMAND mod_imports_test ${CMAKE_CURRENT_BINARY_DIR})
 # buffer_contents_test: versions of Direct3D buffer contents
 # (runtime/hle/buffer_contents.h: locks, unlocks, rewritten buffers);
 # portable.

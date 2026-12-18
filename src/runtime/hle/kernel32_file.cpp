@@ -186,12 +186,18 @@ bool CopyHostFile(const std::string& from, const std::string& to) {
 
 }  // namespace
 
-std::string HostPath(const std::string& guest_path, PathAccess access) {
+std::string ReadGuestPath(const std::string& guest_path) {
   std::string g = AbsGuest(guest_path);
-  if (access == PathAccess::kRead && Game().read_redirect) {
+  if (Game().read_redirect) {
     std::string r = Game().read_redirect(g);
     if (!r.empty()) g = AbsGuest(r);
   }
+  return g;
+}
+
+std::string HostPath(const std::string& guest_path, PathAccess access) {
+  const std::string g = access == PathAccess::kRead ? ReadGuestPath(guest_path)
+                                                    : AbsGuest(guest_path);
   std::vector<std::string> comps;
   if (InstallComponents(g, &comps)) {
     std::string over = Resolve(OverlayRoot(), comps);
@@ -901,7 +907,7 @@ void FillFindData(uint32_t fd, const std::string& host_dir, const std::string& n
   // cAlternateFileName (8.3) left empty.
 }
 
-uint32_t FindFirstFile(Ctx& c, const std::string& guest_pattern, bool wide) {
+uint32_t FindFirstFile(gaddr data, const std::string& guest_pattern, bool wide) {
   std::string pattern = AbsGuest(guest_pattern);
   size_t s = pattern.find_last_of('\\');
   std::string gdir = pattern.substr(0, s), mask = pattern.substr(s + 1);
@@ -924,12 +930,31 @@ uint32_t FindFirstFile(Ctx& c, const std::string& guest_pattern, bool wide) {
     SetLastError(kErrorFileNotFound);
     return kInvalidHandle;
   }
-  FillFindData(Arg(c, 1), f->entries[0].first, f->entries[0].second, wide);
+  FillFindData(data, f->entries[0].first, f->entries[0].second, wide);
   f->next = 1;
   return NewHandle(f);
 }
-HLE("kernel32.dll", FindFirstFileA, 2) { return FindFirstFile(c, GStr(Arg(c, 0)), false); }
-HLE("kernel32.dll", FindFirstFileW, 2) { return FindFirstFile(c, WidePath(Arg(c, 0)), true); }
+HLE("kernel32.dll", FindFirstFileA, 2) { return FindFirstFile(Arg(c, 1), GStr(Arg(c, 0)), false); }
+HLE("kernel32.dll", FindFirstFileW, 2) {
+  return FindFirstFile(Arg(c, 1), WidePath(Arg(c, 0)), true);
+}
+
+// FindFirstFileEx(name, info level, data, search op, filter, flags):
+// FindExInfoStandard and FindExInfoBasic fill the same WIN32_FIND_DATA
+// (the 8.3 name is always left empty). FindExSearchLimitToDirectories is
+// advisory on Windows too (file systems without directory filtering
+// ignore it), so it lists the same entries; device searches and filters
+// are refused. Case-sensitive searches stay case-insensitive.
+uint32_t FindFirstFileEx(Ctx& c, const std::string& name, bool wide) {
+  const uint32_t level = uint32_t(Arg(c, 1)), op = uint32_t(Arg(c, 3));
+  if (level > 1 || op > 1 || Arg(c, 4)) {
+    SetLastError(kErrorInvalidParameter);
+    return kInvalidHandle;
+  }
+  return FindFirstFile(Arg(c, 2), name, wide);
+}
+HLE("kernel32.dll", FindFirstFileExA, 6) { return FindFirstFileEx(c, GStr(Arg(c, 0)), false); }
+HLE("kernel32.dll", FindFirstFileExW, 6) { return FindFirstFileEx(c, WidePath(Arg(c, 0)), true); }
 
 uint32_t FindNextFile(Ctx& c, bool wide) {
   auto o = GetHandle(Arg(c, 0));

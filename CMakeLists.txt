@@ -139,6 +139,8 @@ add_library(recomp_runtime SHARED
   src/runtime/hle/kernel32_sync.cpp
   src/runtime/hle/kernel32_seh.cpp
   src/runtime/hle/kernel32_fiber.cpp
+  src/runtime/hle/kernel32_profile.cpp
+  src/runtime/hle/profile.cpp
   src/runtime/hle/seh64.cpp
   src/runtime/hle/kernel32_misc.cpp
   src/runtime/hle/advapi32.cpp

@@ -1055,8 +1055,47 @@ late-frame rule; on an idle host wake-ups land 15-30 us (Linux) or
   GetLocaleInfo answers US English for any locale, as do GetDateFormat,
   GetTimeFormat and the keyboard layout (00000409); VerLanguageNameA
   names only 0x0409 and answers "Language Neutral" for any other id.
+  The private profile functions (GetPrivateProfileString, -Int and
+  -Section, WritePrivateProfileString; A and W) read and write .ini files
+  as Windows documents them (hle/profile.h, hle/kernel32_profile.cpp):
+  names compare case-insensitively, ';' lines are comments, quotes around
+  a value are dropped, a missing key or file gives the default (trailing
+  blanks stripped) and ERROR_FILE_NOT_FOUND, a value is truncated to
+  nSize-1 and an enumeration (null section or key) to nSize-2 with two
+  NULs. Where the documentation leaves it open, the boundary follows
+  Wine's reference behaviour: a list that fills the buffer exactly is
+  reported as truncated. A file name without a directory is in
+  C:\WINDOWS. Reads take the overlay copy of an install file if there
+  is one; writes go to the overlay (or the per-user tree outside the
+  install), never to the install, so the next read sees them; a file the
+  game reads in place of another (GameConfig::read_redirect) is the one
+  written. A write replaces the file in one step (a synced temporary file
+  renamed over it). UTF-16LE files (byte order mark) stay UTF-16, others
+  are Windows-1252 (or UTF-8 with its mark). No cache: every call reads
+  the file.
+  There is no console: GetConsoleMode and ReadConsoleW fail as for a
+  handle that is no console (ERROR_INVALID_HANDLE), AllocConsole fails
+  (ERROR_NOT_SUPPORTED; Windows would open a console window), and
+  WriteConsole writes to the host's stdout.
+  GetModuleHandleEx finds the EXE or a loaded lifted DLL by address too
+  and follows the PIN and UNCHANGED_REFCOUNT rules; the pseudo modules
+  of HLE DLLs hold no guest addresses. VirtualProtect needs the whole
+  range committed and lpflOldProtect, as on Windows; code of the EXE
+  and of lifted DLLs is ordinary guest memory, so a DLL that patches
+  code (its own call sites, another module's instructions) succeeds, but
+  the patch changes only the bytes the guest reads: the lifted code that
+  runs stays as lifted. A patch that must change behaviour needs the
+  lifter or a hook. Code sections are mapped read-only (PAGE_READONLY,
+  not PAGE_EXECUTE_READ) in what VirtualQuery and VirtualProtect report.
 - user32/gdi32: SDL3 windows; SDL events translated to WM_* and fed to
-  the guest WndProc through PeekMessage/DispatchMessage.
+  the guest WndProc through PeekMessage/DispatchMessage. Windows have no
+  ANSI or Unicode kind (IsWindowUnicode is false): Get/SetWindowLongW
+  and CallWindowProcW are the A functions, so subclassing with
+  SetWindowLongW(GWL_WNDPROC) routes every message the window gets
+  through the new procedure, and CallWindowProcW reaches the previous
+  one with the message unchanged. Messages reach every procedure in
+  their ANSI form (WM_CHAR in Windows-1252, text pointers to ANSI
+  strings).
 - advapi32: registry backed by a small file, seeded per game.
 - ole32: CoCreateInstance for the classes HLE modules register (fails
   cleanly otherwise); oleaut32 BSTRs.

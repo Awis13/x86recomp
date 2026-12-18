@@ -265,7 +265,7 @@ bool AttachLifted(Ctx& c, Module& m) {
 void ReleaseLifted(Ctx& c, Module& m) {
   CallDllMain(c, m, kDllProcessDetach);
   for (Module* d : LiftedDeps(m))
-    if (d->refs && --d->refs == 0) ReleaseLifted(c, *d);
+    if (d->refs && !d->pinned && --d->refs == 0) ReleaseLifted(c, *d);
 }
 
 // A guest string argument, ANSI or UTF-16.
@@ -290,6 +290,53 @@ gaddr ModuleHandleOf(gaddr name, bool wide) {
 
 HLE64("kernel32.dll", GetModuleHandleA, 1) { return ModuleHandleOf(Arg(c, 0), false); }
 HLE64("kernel32.dll", GetModuleHandleW, 1) { return ModuleHandleOf(Arg(c, 0), true); }
+
+// GetModuleHandleEx(flags, name or address, &module): GetModuleHandle that
+// can find the module holding an address (FROM_ADDRESS: the EXE or a
+// loaded lifted DLL; the pseudo modules of the DLLs provided here hold no
+// guest code or data), and that takes a reference on a lifted DLL unless
+// told not to (UNCHANGED_REFCOUNT) or pins it (PIN: FreeLibrary no longer
+// unloads it).
+constexpr uint32_t kModulePin = 1, kModuleUnchangedRefcount = 2, kModuleFromAddress = 4;
+constexpr uint32_t kModuleFlagsKnown = kModulePin | kModuleUnchangedRefcount | kModuleFromAddress;
+
+uint32_t ModuleHandleEx(gaddr name, bool wide, uint32_t flags, gaddr out) {
+  if (out) Wr32(out, 0);
+  if (!out || (flags & ~kModuleFlagsKnown) ||
+      ((flags & kModulePin) && (flags & kModuleUnchangedRefcount))) {
+    SetLastError(kErrorInvalidParameter);
+    return 0;
+  }
+  std::lock_guard<std::recursive_mutex> l(g_loader_mu);
+  gaddr h = 0;
+  if (flags & kModuleFromAddress) {
+    const PeImage& exe = g_proc->img;
+    if (name >= exe.image_base && name - exe.image_base < exe.image_size) h = exe.image_base;
+    for (const Module& m : g_proc->modules)
+      if (m.refs && name >= m.img.image_base && name - m.img.image_base < m.img.image_size)
+        h = m.img.image_base;
+    if (!h) {
+      SetLastError(kErrorModNotFound);
+      return 0;
+    }
+  } else {
+    h = ModuleHandleOf(name, wide);
+    if (!h) return 0;  // ModuleHandleOf set the error
+  }
+  if (Module* m = LoadedDllAt(h)) {
+    if (flags & kModulePin) m->pinned = true;
+    else if (!(flags & kModuleUnchangedRefcount)) m->refs++;
+  }
+  Wr32(out, h);
+  return 1;
+}
+
+HLE("kernel32.dll", GetModuleHandleExA, 3) {
+  return ModuleHandleEx(Arg(c, 1), false, Arg(c, 0), Arg(c, 2));
+}
+HLE("kernel32.dll", GetModuleHandleExW, 3) {
+  return ModuleHandleEx(Arg(c, 1), true, Arg(c, 0), Arg(c, 2));
+}
 
 // GetModuleFileNameW: as GetModuleFileNameA, in WCHARs.
 HLE64("kernel32.dll", GetModuleFileNameW, 3) {
@@ -369,7 +416,7 @@ HLE64("kernel32.dll", LoadLibraryExW, 3) {
 
 HLE64("kernel32.dll", FreeLibrary, 1) {
   std::lock_guard<std::recursive_mutex> l(g_loader_mu);
-  if (Module* m = LoadedDllAt(Arg(c, 0)); m && --m->refs == 0) ReleaseLifted(c, *m);
+  if (Module* m = LoadedDllAt(Arg(c, 0)); m && !m->pinned && --m->refs == 0) ReleaseLifted(c, *m);
   return 1;
 }
 
@@ -511,6 +558,20 @@ HLE("kernel32.dll", WriteConsoleW, 5) {
   if (Arg(c, 3)) Wr32(Arg(c, 3), n);
   return 1;
 }
+// AllocConsole: there is no console to make (output to the standard
+// handles goes to the host's stdout and stderr), so it fails, and the
+// handles stay what they were; Windows would open a console window.
+HLE("kernel32.dll", AllocConsole, 0) {
+  SetLastError(kErrorNotSupported);
+  return 0;
+}
+// ReadConsoleW(input, buffer, chars, &read, control): no handle is a
+// console input buffer here, so it fails as Windows does for a handle that
+// is not one (a file or a pipe), writing nothing.
+HLE("kernel32.dll", ReadConsoleW, 5) {
+  SetLastError(kErrorInvalidHandle);
+  return 0;
+}
 
 HLE("kernel32.dll", GetProcessId, 1) {
   const uint32_t h = Arg(c, 0);
@@ -611,6 +672,12 @@ HLE64("kernel32.dll", IsDebuggerPresent, 0) { return 0; }
 
 HLE64("kernel32.dll", OutputDebugStringA, 1) {
   std::fprintf(stderr, "[guest] %s", GStr(Arg(c, 0)).c_str());
+  return 0;
+}
+HLE64("kernel32.dll", OutputDebugStringW, 1) {
+  const std::u16string w = GWStr(Arg(c, 0));
+  bool bad;
+  std::fprintf(stderr, "[guest] %s", Utf16ToUtf8(w.data(), w.size(), &bad).c_str());
   return 0;
 }
 
@@ -905,11 +972,26 @@ HLE64("kernel32.dll", VirtualFree, 3) {
   return 0;
 }
 
+// VirtualProtect(addr, size, new, &old): every page of the range must be
+// committed (ERROR_INVALID_ADDRESS otherwise) and `old` is required
+// (ERROR_NOACCESS); old gets the first page's protection. Code of the EXE
+// and of lifted DLLs is ordinary committed guest memory, so making it
+// writable succeeds as on Windows; a patch written there changes the
+// bytes the guest reads, not the lifted code that runs.
 HLE("kernel32.dll", VirtualProtect, 4) {
   uint32_t addr = Arg(c, 0), size = Arg(c, 1), prot = Arg(c, 2),
            old = Arg(c, 3);
-  if (old) Wr32(old, ProtToWin(g_proc->mem.QueryProt(addr)));
-  return g_proc->mem.Protect(addr, size, ProtFromWin(prot)) ? 1 : 0;
+  if (!old) {
+    SetLastError(kErrorNoAccess);
+    return 0;
+  }
+  const uint32_t was = ProtToWin(g_proc->mem.QueryProt(addr));
+  if (!g_proc->mem.Protect(addr, size, ProtFromWin(prot))) {
+    SetLastError(kErrorInvalidAddress);
+    return 0;
+  }
+  Wr32(old, was);
+  return 1;
 }
 
 HLE("kernel32.dll", VirtualLock, 2) { return 1; }

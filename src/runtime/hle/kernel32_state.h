@@ -118,9 +118,14 @@ bool CloseHandleValue(uint32_t h);
 // install. kWrite always gives the overlay path (creating the overlay's
 // parent directories when the guest can see that directory); kUpdate also
 // copies an install-only file into the overlay first (open for update).
+// kRead first takes the file GameConfig::read_redirect names instead, if
+// any (ReadGuestPath).
 enum class PathAccess { kRead, kWrite, kUpdate };
 std::string HostPath(const std::string& guest_path,
                      PathAccess access = PathAccess::kRead);
+// The absolute guest path a read of guest_path goes to: itself, or the
+// file GameConfig::read_redirect names instead.
+std::string ReadGuestPath(const std::string& guest_path);
 // A Unicode path (W functions, UTF-8 APIs) as the guest's narrow
 // Windows-1252 path, the form HostPath takes; fatal for a character
 // outside Windows-1252.
