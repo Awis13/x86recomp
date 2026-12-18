@@ -379,6 +379,71 @@ fragment MotionOut motion_fs(TriOut in [[stage_in]], depth2d<float> depth [[text
   return o;
 }
 
+// Camera motion + reactive mask for MetalFX Temporal Scaler in a single pass:
+// flags pixels whose reprojected previous-frame colour diverges outside this
+// frame's 3x3 local neighbourhood (moving cars, pedestrians, wheels, rain,
+// smoke, flashing sirens, dynamic reflections) plus bright emissive/headlight
+// spikes and foreground silhouette depth edges, so MetalFX rejects ghost
+// history on dynamic content while keeping crisp multi-frame AA on static world.
+struct MotionReactiveParams {
+  float4x4 m;
+  float2 inv_size;
+  uint has_prev;
+  uint pad;
+};
+struct MotionReactiveOut {
+  float2 mv [[color(0)]];
+  half reactive [[color(1)]];
+  float d [[depth(any)]];
+};
+fragment MotionReactiveOut motion_reactive_fs(TriOut in [[stage_in]],
+                                              depth2d<float> depth [[texture(0)]],
+                                              texture2d<half> cur_col [[texture(1)]],
+                                              texture2d<half> prev_col [[texture(2)]],
+                                              constant MotionReactiveParams& mp [[buffer(0)]]) {
+  const uint2 px = uint2(in.pos.xy);
+  const int2 sz = int2(cur_col.get_width(), cur_col.get_height());
+  const float d = depth.read(px);
+  const float4 prev_h = mp.m * float4(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0, d, 1.0);
+  const float2 p = prev_h.xy / prev_h.w;
+  const float2 prev_uv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+  MotionReactiveOut o;
+  o.mv = prev_uv - in.uv;
+  o.d = d;
+  if (mp.has_prev == 0u || any(prev_uv < 0.0) || any(prev_uv > 1.0)) {
+    o.reactive = 0.0h;
+    return o;
+  }
+  constexpr sampler lin(filter::linear, address::clamp_to_edge);
+  const half3 c0 = cur_col.read(px).rgb;
+  half3 lo = c0, hi = c0;
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      if (dx == 0 && dy == 0) continue;
+      const uint2 q = uint2(clamp(int2(px) + int2(dx, dy), int2(0), sz - 1));
+      const half3 nb = cur_col.read(q).rgb;
+      lo = min(lo, nb);
+      hi = max(hi, nb);
+    }
+  }
+  const half3 pr = prev_col.sample(lin, prev_uv).rgb;
+  // Margin for subpixel Halton jitter so static edges stay crisp (reactive ~0).
+  const half3 margin = half3(0.055h);
+  const half3 clamped = clamp(pr, lo - margin, hi + margin);
+  const half3 diff = abs(pr - clamped);
+  const float luma_diff = dot(float3(diff), float3(0.299, 0.587, 0.114));
+  const float max_diff = float(max(diff.r, max(diff.g, diff.b)));
+  float react = smoothstep(0.04, 0.22, max(luma_diff, max_diff * 0.85));
+  // Boost very bright shifting emissives (headlights, police strobes, sparks, neon).
+  const float cur_peak = float(max(c0.r, max(c0.g, c0.b)));
+  const float prev_peak = float(max(pr.r, max(pr.g, pr.b)));
+  if (max(cur_peak, prev_peak) > 0.90) {
+    react = max(react, smoothstep(0.08, 0.28, abs(cur_peak - prev_peak)));
+  }
+  o.reactive = half(saturate(react));
+  return o;
+}
+
 // Temporal antialiasing (RECOMP_UPSCALER=taa), one pass at the back
 // buffer's size. The history is reprojected by the camera (motion from the
 // nearest depth around the pixel, so edges move with their foreground),
@@ -665,6 +730,27 @@ class MetalDevice final : public Device {
       }
       if (const char* r = std::getenv("RECOMP_RENDER_SCALE"))
         render_scale_ = std::clamp(float(std::atof(r)), 0.25f, 1.0f);
+      drs_max_scale_ = render_scale_;
+      if (const char* drs = std::getenv("RECOMP_DRS_TARGET_FPS")) {
+        const int fps = std::atoi(drs);
+        if (fps >= 30 && fps <= 240) {
+          drs_target_fps_ = fps;
+          std::fprintf(stderr, "gfx: dynamic resolution scaling targeting %d fps (max scale %.2f)\n",
+                       drs_target_fps_, drs_max_scale_);
+        }
+      }
+      if (const char* lb = std::getenv("RECOMP_LOD_BIAS")) {
+        lod_bias_override_ = std::clamp(float(std::atof(lb)), -2.0f, 2.0f);
+        has_lod_bias_override_ = true;
+      }
+      if (const char* fg = std::getenv("RECOMP_FRAME_GEN"); fg && *fg != '\0' && *fg != '0') {
+        if (FrameGenSupported(dev_)) {
+          frame_gen_ = true;
+          std::fprintf(stderr, "gfx: MetalFX frame interpolation enabled\n");
+        } else {
+          std::fprintf(stderr, "gfx: MetalFX frame interpolation requested but unsupported on this GPU/OS\n");
+        }
+      }
       if (upscaler_ == Upscaler::Smaa || upscaler_ == Upscaler::Taa) render_scale_ = 1.0f;  // antialiasing only
       if (upscaler_ != Upscaler::Off)
         std::fprintf(stderr, "gfx: scene at %.2f of the back buffer, then %s\n", render_scale_,
@@ -1194,7 +1280,7 @@ class MetalDevice final : public Device {
 #if TARGET_OS_OSX
       Rec([this, vsync] {
         layer_.displaySyncEnabled = vsync;
-        if (!explicit_drawables_) layer_.maximumDrawableCount = vsync ? 3 : 2;
+        if (!explicit_drawables_) layer_.maximumDrawableCount = (vsync || frame_gen_) ? 3 : 2;
       });
 #endif
       vsync_ = vsync;
@@ -1267,6 +1353,11 @@ class MetalDevice final : public Device {
     std::lock_guard<std::recursive_mutex> l(mu_);
     auto it = textures_.find(tid);
     if (it == textures_.end()) return;
+    if (dn_swapped_tex_ == &it->second) {
+      dn_swapped_tex_->tex = dn_swapped_orig_;
+      dn_swapped_tex_ = nullptr;
+      dn_swapped_orig_ = nil;
+    }
     bool bound = current_color_ == tid;
     if (current_color_ == tid) current_color_ = 0, current_level_ = 0;
     for (ColorTarget& e : current_extra_)
@@ -1340,7 +1431,11 @@ class MetalDevice final : public Device {
     // Sampled when copied to a full-size depth buffer (DepthProxy), or read
     // by TAA.
     Depth d = NewDepth(rw, rh, fmt, scaled || scene);
+    d.orig_w = w;
+    d.orig_h = h;
+    d.fmt = fmt;
     d.scaled = scaled;
+    d.scene = scene;
     if (!d.tex) return 0;
     if (perf_) pc_.depths++;
     DepthId did = next_id_++;
@@ -1357,7 +1452,11 @@ class MetalDevice final : public Device {
     Depth d = NewDepth(rw, rh, Format::D24S8, true);
     if (!d.tex) return 0;
     if (perf_) pc_.depths++;
+    d.orig_w = w;
+    d.orig_h = h;
+    d.fmt = Format::D24S8;
     d.scaled = scaled;
+    d.scene = scene;
     Tex t;
     t.scaled = scaled;
     t.scene = scene;
@@ -1730,6 +1829,7 @@ class MetalDevice final : public Device {
       submitted_serial = serial_;
       vsync_now = vsync_;
       EndFrame();
+      if (drs_target_fps_ > 0) UpdateDynamicResolution();
       pace_after = low_latency_ && !sync_;
     }
     if (pace_after) PaceAfterPresent(submitted_serial, vsync_now);
@@ -5598,7 +5698,20 @@ class MetalDevice final : public Device {
       sd.inputHeight = ih;
       sd.outputWidth = NSUInteger(bb_w_);
       sd.outputHeight = NSUInteger(bb_h_);
+      sd.autoExposureEnabled = YES;
+      sd.requiresSynchronousInitialization = YES;
+      bool reactive_on = false;
+      if (@available(macOS 14.4, iOS 17.4, *)) {
+        sd.reactiveMaskTextureEnabled = YES;
+        sd.reactiveMaskTextureFormat = MTLPixelFormatR8Unorm;
+        reactive_on = true;
+      }
       id<MTLFXTemporalScaler> sc = [sd newTemporalScalerWithDevice:dev_];
+      if (!sc && reactive_on) {
+        if (@available(macOS 14.4, iOS 17.4, *)) sd.reactiveMaskTextureEnabled = NO;
+        reactive_on = false;
+        sc = [sd newTemporalScalerWithDevice:dev_];
+      }
       if (!sc) {
         WarnF("gfx: MetalFX temporal scaler %lux%lu -> %dx%d unavailable: bilinear\n", (unsigned long)iw,
               (unsigned long)ih, bb_w_, bb_h_);
@@ -5608,10 +5721,13 @@ class MetalDevice final : public Device {
       sc.motionVectorScaleX = float(iw);
       sc.motionVectorScaleY = float(ih);
       sc.depthReversed = NO;
-      for (id o : {(id)scaler_, (id)motion_tex_, (id)fx_depth_, (id)fx_out_})
+      for (id o : {(id)scaler_, (id)motion_tex_, (id)fx_depth_, (id)fx_out_, (id)fx_reactive_, (id)fx_prev_low_})
         if (o) Keep(o);
       scaler_ = sc;
       fx_out_ = nil;
+      fx_reactive_ = nil;
+      fx_prev_low_ = nil;
+      fx_have_prev_low_ = false;
       auto tex = [&](MTLPixelFormat pf, NSUInteger w, NSUInteger h, MTLTextureUsage usage) {
         MTLTextureDescriptor* td =
             [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h mipmapped:NO];
@@ -5623,15 +5739,31 @@ class MetalDevice final : public Device {
                         MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | sc.motionTextureUsage);
       fx_depth_ = tex(MTLPixelFormatDepth32Float, iw, ih,
                       MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | sc.depthTextureUsage);
+      if (reactive_on) {
+        MTLTextureUsage reactive_usage = MTLTextureUsageShaderRead;
+        if (@available(macOS 14.4, iOS 17.4, *)) {
+#if defined(__MAC_27_0)
+          if (@available(macOS 27.0, iOS 27.0, tvOS 27.0, *))
+            reactive_usage = sc.reactiveMaskTextureUsage;
+          else
+#endif
+            reactive_usage = sc.reactiveTextureUsage;
+        }
+        fx_reactive_ = tex(MTLPixelFormatR8Unorm, iw, ih,
+                           MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | reactive_usage);
+        fx_prev_low_ = tex(MTLPixelFormatBGRA8Unorm, iw, ih, MTLTextureUsageShaderRead);
+      }
       // Sharpened, MetalFX writes fx_out_ and RCAS reads it into the back
       // buffer.
       if (RcasActive(sharpness_) || (backbuffer_.usage & sc.outputTextureUsage) != sc.outputTextureUsage)
         fx_out_ = tex(MTLPixelFormatBGRA8Unorm, NSUInteger(bb_w_), NSUInteger(bb_h_),
                       MTLTextureUsageShaderRead | sc.outputTextureUsage);
       EnsureMotionPipe();
+      if (fx_reactive_) EnsureMotionReactivePipe();
       fx_reset_ = true;
-      std::fprintf(stderr, "gfx: MetalFX temporal scaler %lux%lu -> %dx%d%s\n", (unsigned long)iw,
-                   (unsigned long)ih, bb_w_, bb_h_, fx_out_ && !RcasActive(sharpness_) ? " (then copied)" : "");
+      std::fprintf(stderr, "gfx: MetalFX temporal scaler %lux%lu -> %dx%d (auto-exposure%s)%s\n", (unsigned long)iw,
+                   (unsigned long)ih, bb_w_, bb_h_, fx_reactive_ ? ", reactive mask" : "",
+                   fx_out_ && !RcasActive(sharpness_) ? " (then copied)" : "");
       if (RcasActive(sharpness_)) std::fprintf(stderr, "gfx: sharpening %.2f after MetalFX (temporal)\n", sharpness_);
       return true;
     }
@@ -5651,6 +5783,19 @@ class MetalDevice final : public Device {
     NSError* err = nil;
     motion_pipe_ = [dev_ newRenderPipelineStateWithDescriptor:pd error:&err];
     if (!motion_pipe_) FatalF("gfx: motion pipeline: %s", err.localizedDescription.UTF8String);
+  }
+
+  void EnsureMotionReactivePipe() {
+    if (motion_reactive_pipe_) return;
+    MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [internal_lib_ newFunctionWithName:@"tri_vs"];
+    pd.fragmentFunction = [internal_lib_ newFunctionWithName:@"motion_reactive_fs"];
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatRG16Float;
+    pd.colorAttachments[1].pixelFormat = MTLPixelFormatR8Unorm;
+    pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    NSError* err = nil;
+    motion_reactive_pipe_ = [dev_ newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!motion_reactive_pipe_) FatalF("gfx: motion reactive pipeline: %s", err.localizedDescription.UTF8String);
   }
 
   // MetalFX's spatial scaler for low_color_'s size to the back buffer's,
@@ -5982,19 +6127,27 @@ void main() {
       const bool reversed = ReversedDepth(scene_depth_.pixelFormat);
       const bool reset = CameraMotion(mm.v, reversed);
       __unsafe_unretained id<MTLTexture> depth = scene_depth_, motion = motion_tex_, fxd = fx_depth_,
+                                         react = fx_reactive_, prev_low = fx_prev_low_,
                                          out = fx_out_ ? fx_out_ : back;
-      __unsafe_unretained id<MTLRenderPipelineState> mp = motion_pipe_;
+      __unsafe_unretained id<MTLRenderPipelineState> mp = react ? motion_reactive_pipe_ : motion_pipe_;
       __unsafe_unretained id<MTLDepthStencilState> ds = depth_copy_ds_;
       __unsafe_unretained id<MTLFXTemporalScaler> sc = scaler_;
+      const bool has_prev = fx_have_prev_low_ && !reset;
+      fx_have_prev_low_ = react != nil && prev_low != nil;
       const float jx = jitter_[0] * jitter_sign_[0], jy = jitter_[1] * jitter_sign_[1];
       const float mvs = mv_sign_;
       const float con = RcasActive(sharpness_) ? RcasConstant(sharpness_) : 0.0f;
       Rec([=, this] {
-        // Motion, and the depth MetalFX takes, in one pass.
+        // Motion, reactive mask (when supported), and Depth32Float copy in one pass.
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = motion;
         rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        if (react) {
+          rp.colorAttachments[1].texture = react;
+          rp.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+          rp.colorAttachments[1].storeAction = MTLStoreActionStore;
+        }
         rp.depthAttachment.texture = fxd;
         rp.depthAttachment.loadAction = MTLLoadActionDontCare;
         rp.depthAttachment.storeAction = MTLStoreActionStore;
@@ -6002,12 +6155,32 @@ void main() {
         [e setRenderPipelineState:mp];
         [e setDepthStencilState:ds];
         [e setFragmentTexture:depth atIndex:0];
-        [e setFragmentBytes:mm.v length:sizeof mm.v atIndex:0];
+        if (react) {
+          struct MrParams {
+            float m[16];
+            float inv_size[2];
+            uint32_t has_prev;
+            uint32_t pad;
+          } mrp;
+          std::memcpy(mrp.m, mm.v, sizeof mrp.m);
+          mrp.inv_size[0] = 1.0f / float(std::max(lw, 1));
+          mrp.inv_size[1] = 1.0f / float(std::max(lh, 1));
+          mrp.has_prev = has_prev ? 1u : 0u;
+          mrp.pad = 0;
+          [e setFragmentTexture:low atIndex:1];
+          [e setFragmentTexture:prev_low atIndex:2];
+          [e setFragmentBytes:&mrp length:sizeof mrp atIndex:0];
+        } else {
+          [e setFragmentBytes:mm.v length:sizeof mm.v atIndex:0];
+        }
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [e endEncoding];
         sc.colorTexture = low;
         sc.depthTexture = fxd;
         sc.motionTexture = motion;
+        if (react) {
+          if (@available(macOS 14.4, iOS 17.4, *)) sc.reactiveMaskTexture = react;
+        }
         sc.outputTexture = out;
         sc.jitterOffsetX = jx;
         sc.jitterOffsetY = jy;
@@ -6017,6 +6190,11 @@ void main() {
         sc.reset = reset;
         [sc encodeToCommandBuffer:cmd_];
         TimedMarkerAfter(cmd_, "metalfx upscale", out, gp_scratch_);
+        if (prev_low) {
+          id<MTLBlitCommandEncoder> pbl = [cmd_ blitCommandEncoder];
+          [pbl copyFromTexture:low toTexture:prev_low];
+          [pbl endEncoding];
+        }
         if (out == back) return;
         if (con > 0.0f) return EncodeSharpen(out, back, con);
         id<MTLBlitCommandEncoder> bl = [cmd_ blitCommandEncoder];
@@ -6053,6 +6231,100 @@ void main() {
       });
     }
     FogOver();
+    // Capture scene-without-HUD + motion/depth for MetalFX Frame Interpolation.
+    if (frame_gen_ && scene_depth_ && HaveCamera() && EnsureFrameGenCapture(bw, bh)) {
+      struct FgSnap {
+        float m[16];
+        float jitter[2];
+        float mv_scale[2];
+        float near_p, far_p, fov_deg, aspect, dt;
+        bool reversed, reset, reuse_motion;
+      } fgs{};
+      const bool reversed = ReversedDepth(scene_depth_.pixelFormat);
+      // Reuse motion_tex_ and fx_depth_ if MetalFX Temporal Scaler already wrote them.
+      const bool reuse_mfx = upscaler_ == Upscaler::MetalFX && motion_tex_ && fx_depth_;
+      const bool reuse_dn = upscaler_ == Upscaler::Denoise && denoiser_ && denoiser_->Current().motion &&
+                            denoiser_->Current().depth;
+      fgs.reuse_motion = reuse_mfx || reuse_dn;
+      fgs.reversed = reversed;
+      fgs.reset = !have_prev_ || fx_reset_;
+      if (!fgs.reuse_motion) {
+        fgs.reset = CameraMotion(fgs.m, reversed);
+      } else {
+        double inv[16], mm[16];
+        if (have_prev_ && Invert4(vp_cur_, inv)) {
+          Mul4(inv, vp_prev_, mm);
+          double cut_z = 0.99, n = 0.1, f = 1000.0;
+          if (NearFar(vp_cur_, &n, &f)) {
+            const double d = std::clamp(20.0, n * 2.0, f * 0.5);
+            cut_z = f / (f - n) * (1.0 - n / d);
+          }
+          if (CameraCut(mm, cut_z)) fgs.reset = true;
+        }
+      }
+      double n = 0.1, f = 1000.0;
+      NearFar(vp_cur_, &n, &f);
+      fgs.near_p = float(std::max(n, 0.01));
+      fgs.far_p = float(std::max(f, n + 1.0));
+      // Derive vertical FOV from projection row 1 (col 1) if possible, else 55 deg.
+      double view_m[16], proj_m[16];
+      fgs.fov_deg = 55.0f;
+      if (RtSplitCamera(vp_cur_, view_m, proj_m) && std::fabs(proj_m[5]) > 1e-4) {
+        const double fov_rad = 2.0 * std::atan(1.0 / std::fabs(proj_m[5]));
+        fgs.fov_deg = float(std::clamp(fov_rad * (180.0 / 3.141592653589793), 20.0, 120.0));
+      }
+      fgs.aspect = bh > 0 ? float(bw) / float(bh) : 16.0f / 9.0f;
+      const double now_t = CACurrentMediaTime();
+      fgs.dt = fg_last_t_ > 0.0 ? float(std::clamp(now_t - fg_last_t_, 0.002, 0.1)) : (1.0f / 60.0f);
+      fg_last_t_ = now_t;
+      fgs.jitter[0] = jitter_[0] * jitter_sign_[0];
+      fgs.jitter[1] = jitter_[1] * jitter_sign_[1];
+      __unsafe_unretained id<MTLTexture> src_depth =
+          reuse_mfx ? fx_depth_ : reuse_dn ? denoiser_->Current().depth : fg_depth_;
+      __unsafe_unretained id<MTLTexture> src_motion =
+          reuse_mfx ? motion_tex_ : reuse_dn ? denoiser_->Current().motion : fg_motion_;
+      fgs.mv_scale[0] = mv_sign_ * float(src_motion.width);
+      fgs.mv_scale[1] = mv_sign_ * float(src_motion.height);
+      __unsafe_unretained id<MTLTexture> depth_raw = scene_depth_, fgs_tex = fg_scene_;
+      __unsafe_unretained id<MTLRenderPipelineState> mp = motion_pipe_;
+      __unsafe_unretained id<MTLDepthStencilState> ds = depth_copy_ds_;
+      if (!fgs.reuse_motion) EnsureMotionPipe(), mp = motion_pipe_;
+      Rec([=, this] {
+        if (!fgs.reuse_motion && src_motion && src_depth) {
+          MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+          rp.colorAttachments[0].texture = src_motion;
+          rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+          rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+          rp.depthAttachment.texture = src_depth;
+          rp.depthAttachment.loadAction = MTLLoadActionDontCare;
+          rp.depthAttachment.storeAction = MTLStoreActionStore;
+          id<MTLRenderCommandEncoder> e = TimedRender(cmd_, rp, "fg motion");
+          [e setRenderPipelineState:mp];
+          [e setDepthStencilState:ds];
+          [e setFragmentTexture:depth_raw atIndex:0];
+          [e setFragmentBytes:fgs.m length:sizeof fgs.m atIndex:0];
+          [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+          [e endEncoding];
+        }
+        id<MTLBlitCommandEncoder> bl = [cmd_ blitCommandEncoder];
+        [bl copyFromTexture:back toTexture:fgs_tex];
+        [bl endEncoding];
+        fg_enc_depth_ = src_depth;
+        fg_enc_motion_ = src_motion;
+        fg_enc_near_ = fgs.near_p;
+        fg_enc_far_ = fgs.far_p;
+        fg_enc_fov_ = fgs.fov_deg;
+        fg_enc_aspect_ = fgs.aspect;
+        fg_enc_dt_ = fgs.dt;
+        fg_enc_jitter_[0] = fgs.jitter[0];
+        fg_enc_jitter_[1] = fgs.jitter[1];
+        fg_enc_mv_scale_[0] = fgs.mv_scale[0];
+        fg_enc_mv_scale_[1] = fgs.mv_scale[1];
+        fg_enc_reversed_ = fgs.reversed;
+        fg_enc_reset_ = fgs.reset;
+        fg_enc_ready_ = true;
+      });
+    }
     if (hdr_.on) {
       hdr_snap_ = true;
       Rec([=, this] { HdrSnapshot(back); });
@@ -6147,12 +6419,91 @@ void main() {
     cam_vote_.Reset();
     frame_scene_ = composited_ = false;
     scene_depth_ = nil;
-    // 8 phases for TAA (a short cycle shimmers less when the history is
-    // clipped) and the denoiser (Apple's 8 x scale^2 at 1:1), 16 for
-    // MetalFX.
-    jitter_phase_ = (jitter_phase_ + 1) % (FullSizeScene() ? 8 : 16);
+    // Scale-aware Halton jitter phase count per Apple's MetalFX guide:
+    // ceil(8 * (output / input)^2) -> 8 at 100%, 18 at 67%, 24 at 58%, 32 at 50%.
+    // TAA stays at 8 phases.
+    const float inv_scale = 1.0f / std::max(render_scale_, 0.5f);
+    const int phases = upscaler_ == Upscaler::Taa
+                           ? 8
+                           : std::clamp(int(std::ceil(8.0f * inv_scale * inv_scale)), 8, 32);
+    jitter_phase_ = (jitter_phase_ + 1) % phases;
     jitter_[0] = Halton(jitter_phase_ + 1, 2) - 0.5f;
     jitter_[1] = Halton(jitter_phase_ + 1, 3) - 0.5f;
+  }
+
+  // Dynamic resolution scaling (RECOMP_DRS_TARGET_FPS): steps render_scale_
+  // cleanly across discrete tiers between frames using GPU frame-time feedback.
+  void UpdateDynamicResolution() {
+    if (drs_target_fps_ <= 0 || (upscaler_ != Upscaler::MetalFX && upscaler_ != Upscaler::Denoise)) return;
+    const double gpu_ms = pace_->last_gpu_ms.load(std::memory_order_relaxed);
+    if (!(gpu_ms > 0.1)) return;
+    drs_ema_ms_ = drs_ema_ms_ <= 0.0 ? gpu_ms : drs_ema_ms_ * 0.85 + gpu_ms * 0.15;
+    const double budget_ms = 0.85 * (1000.0 / double(drs_target_fps_));
+    static constexpr float kTiers[] = {0.55f, 0.65f, 0.75f, 0.85f, 1.0f};
+    int cur_tier = 0;
+    for (int i = 0; i < 5; i++) {
+      if (kTiers[i] <= drs_max_scale_ + 0.01f && std::fabs(kTiers[i] - render_scale_) < 0.04f) cur_tier = i;
+    }
+    int max_tier = 0;
+    for (int i = 0; i < 5; i++)
+      if (kTiers[i] <= drs_max_scale_ + 0.01f) max_tier = i;
+    int next_tier = cur_tier;
+    if (drs_ema_ms_ > budget_ms * 1.08) {
+      drs_over_++;
+      drs_under_ = 0;
+      if (drs_over_ >= 12 && cur_tier > 0) next_tier = cur_tier - 1;
+    } else if (drs_ema_ms_ < budget_ms * 0.72) {
+      drs_under_++;
+      drs_over_ = 0;
+      if (drs_under_ >= 60 && cur_tier < max_tier) next_tier = cur_tier + 1;
+    } else {
+      drs_over_ = 0;
+      drs_under_ = 0;
+    }
+    if (next_tier == cur_tier) return;
+    drs_over_ = drs_under_ = 0;
+    const float new_scale = std::min(kTiers[next_tier], drs_max_scale_);
+    ResizeSceneTargetsForScale(new_scale);
+  }
+
+  void ResizeSceneTargetsForScale(float new_scale) {
+    if (std::fabs(new_scale - render_scale_) < 0.01f) return;
+    render_scale_ = new_scale;
+    for (auto& [tid, t] : textures_) {
+      if (!t.rt || !t.scene || t.cube || t.depth) continue;
+      int rw = t.w, rh = t.h;
+      t.scaled = ScaledSize(t.w, t.h, &rw, &rh, &t.scene);
+      if (int(t.tex.width) == rw && int(t.tex.height) == rh) continue;
+      id<MTLTexture> fresh = NewTexture(MTLTextureType2D, TexFormat(t.fmt), rw, rh, t.levels, true, t.opaque);
+      if (!fresh) continue;
+      Keep(t.tex);
+      t.tex = fresh;
+    }
+    for (auto& [did, d] : depths_) {
+      if (!d.scene || d.orig_w <= 0 || d.orig_h <= 0) continue;
+      int rw = d.orig_w, rh = d.orig_h;
+      bool sc = false;
+      d.scaled = ScaledSize(d.orig_w, d.orig_h, &rw, &rh, &sc);
+      if (int(d.tex.width) == rw && int(d.tex.height) == rh) continue;
+      Depth fresh = NewDepth(rw, rh, d.fmt, true);
+      if (!fresh.tex) continue;
+      Keep(d.tex);
+      d.tex = fresh.tex;
+      d.stencil = fresh.stencil;
+      d.bias_scale = fresh.bias_scale;
+      for (auto& [tid, t] : textures_) {
+        if (t.depth == did) {
+          t.tex = d.tex;
+          t.scaled = d.scaled;
+          t.reversed_depth = ReversedDepth(d.tex.pixelFormat);
+        }
+      }
+    }
+    fx_reset_ = true;
+    fx_have_prev_low_ = false;
+    BindTarget();
+    std::fprintf(stderr, "gfx: DRS adjusted scale to %.2f (GPU %.1f ms, target %d fps)\n", render_scale_,
+                 drs_ema_ms_, drs_target_fps_);
   }
 
   // ---- MetalFX's denoiser of the lit scene (rt_denoise.h)
@@ -6223,12 +6574,16 @@ void main() {
                        ? upscaler_
                        : Upscaler::Taa;
     upscaler_ = Upscaler::Denoise;
-    render_scale_ = 1.0f;
+    // Allow MetalFX Temporal Denoised Scaler to denoise AND upscale together
+    // when RECOMP_RENDER_SCALE < 1 (clamped to the device's supported scale range).
+    const float min_r = hi > 1.0f ? (1.0f / hi) : 1.0f;
+    const float max_r = lo > 0.0f ? std::min(1.0f / lo, 1.0f) : 1.0f;
+    render_scale_ = std::clamp(render_scale_, min_r, max_r);
+    drs_max_scale_ = render_scale_;
     dn_on_ = true;
     std::fprintf(stderr,
-                 "gfx: MetalFX's denoiser on the lit scene before post-processing (input scales %.3g to %.3g; at 1), "
-                 "soft sun shadows; it replaces the anti-aliasing asked for\n",
-                 lo, hi);
+                 "gfx: MetalFX's denoiser on the lit scene before post-processing (render scale %.2f, supported %.3g-%.3g)\n",
+                 render_scale_, lo, hi);
   }
 
   // The denoiser stops for good (why on stderr and in the perf stats): the
@@ -6277,7 +6632,10 @@ void main() {
     const Tex *at = flat(g.albedo_sampler), *nt = flat(g.normal_sampler), *st = flat(g.surface_sampler);
     if (!at || !nt || !st) return;
     std::vector<id> retired;
-    const bool made = denoiser_->Ensure(uint32_t(lt->tex.width), uint32_t(lt->tex.height), lt->tex.pixelFormat,
+    const uint32_t in_w = uint32_t(lt->tex.width), in_h = uint32_t(lt->tex.height);
+    const uint32_t out_w = (render_scale_ < 0.99f && bb_w_ > int(in_w) && bb_h_ > int(in_h)) ? uint32_t(bb_w_) : in_w;
+    const uint32_t out_h = (render_scale_ < 0.99f && bb_w_ > int(in_w) && bb_h_ > int(in_h)) ? uint32_t(bb_h_) : in_h;
+    const bool made = denoiser_->Ensure(in_w, in_h, out_w, out_h, lt->tex.pixelFormat,
                                         reflector_ != nullptr, &retired);
     for (id o : retired) Keep(o);
     if (!made) return DenoiseOff("MetalFX could not make it for the lit scene's size and format");
@@ -6343,7 +6701,7 @@ void main() {
     // (The texture traded for: one of the game's the first time, which
     // MetalFX may not write; then the outputs alternate.)
     const MTLTextureUsage need = t->tex.usage | dn->OutputUsage();
-    if (!dn_out_ || dn_out_.width != set.w || dn_out_.height != set.h ||
+    if (!dn_out_ || dn_out_.width != set.out_w || dn_out_.height != set.out_h ||
         dn_out_.pixelFormat != t->tex.pixelFormat || (dn_out_.usage & need) != need) {
       Keep(dn_out_);
       dn_out_ = dn->NewOutput(t->tex.usage);
@@ -6377,10 +6735,18 @@ void main() {
       dn->EncodeMasks(cmd_, set, depth, hit, counts, 0);
       RtDenoiser::EncodeDenoise(cmd_, set, color, out, f);
     });
-    // (Both stay held: one by the texture, the other here.)
+    // When upscaling (out_w != w), keep `t`'s original internal-res texture so
+    // DenoiseEndFrame restores it before next frame's lighting pass renders at
+    // internal resolution; when 1:1 native, swap in place as before.
     id<MTLTexture> old = t->tex;
-    t->tex = dn_out_;
-    dn_out_ = old;
+    if (set.out_w != set.w || set.out_h != set.h) {
+      dn_swapped_tex_ = t;
+      dn_swapped_orig_ = old;
+      t->tex = dn_out_;
+    } else {
+      t->tex = dn_out_;
+      dn_out_ = old;
+    }
     for (int i = 0; i < pass_.targets; i++)
       if (pass_.color[i] == old) {
         BindTarget();  // (its pass drew into the old texture)
@@ -6397,6 +6763,11 @@ void main() {
   // that was not starts the next one's history over, and too many in a
   // row turn the denoiser off), the next frame's number.
   void DenoiseEndFrame() {
+    if (dn_swapped_tex_ && dn_swapped_orig_) {
+      dn_swapped_tex_->tex = dn_swapped_orig_;
+      dn_swapped_tex_ = nullptr;
+      dn_swapped_orig_ = nil;
+    }
     if (dn_on_ && dn_lit_ && !dn_done_) {
       if (perf_) pc_.dn_missed++;
       if (++dn_missed_ >= kDenoiseMissLimit)
@@ -6432,9 +6803,12 @@ void main() {
   struct Depth {
     id<MTLTexture> tex = nil;
     int w = 0, h = 0;
+    int orig_w = 0, orig_h = 0;
+    Format fmt = Format::D24S8;
     bool stencil = false;
     float bias_scale = 8388608.0f;  // float depth: 2^23 per unit of depth range
     bool scaled = false;  // at the internal resolution (ScaledSize)
+    bool scene = false;
     WDepth wd;            // the projection draws from w use (reversed_z.h)
     uint64_t rt_epoch = 0, rt_camera = 0;  // as Tex's (RtNoteWrites)
   };
@@ -6833,7 +7207,13 @@ void main() {
       if (const Tex* t = FindTex(d.textures[r]); int(r) != mask_reg && int(r) != refl_reg && int(r) != ao_reg && t &&
                                                  t->depth && ReversedDepth(t->tex.pixelFormat))
         pst.alpha[2] |= int32_t(1u << r);
-    const float lod_bias = jitter_draw_ && upscaler_ == Upscaler::Taa ? kTaaLodBias : 0.0f;
+    const float lod_bias = [&]() {
+      if (!jitter_draw_) return 0.0f;
+      if (has_lod_bias_override_) return lod_bias_override_;
+      if ((upscaler_ == Upscaler::MetalFX || upscaler_ == Upscaler::Denoise) && render_scale_ < 0.99f)
+        return std::clamp(0.85f * std::log2(render_scale_), -1.5f, 0.0f);
+      return upscaler_ == Upscaler::Taa ? kTaaLodBias : 0.0f;
+    }();
     for (uint32_t r = 0; r < 16 && d.sampler_states; r++) pst.bias[r] = AsFloat(d.sampler_states[r][8]) + lod_bias;
     pst.vscale[0] = 1.0f / pass_.sx;
     pst.vscale[1] = 1.0f / pass_.sy;
@@ -9063,6 +9443,70 @@ void main() {
       cmd_ = [queue_ commandBuffer];
       [cmd_ enqueue];
     }
+    // MetalFX Frame Interpolation (RECOMP_FRAME_GEN=1, macOS 26+): generate and
+    // present an intermediate frame between the previous scene and this one,
+    // using `front` (backbuffer + HUD) with uiTextureComposited=YES so HUD stays crisp.
+    if (frame_gen_ && fg_enc_ready_ && !link_on_) {
+      fg_enc_ready_ = false;
+      const bool can_interp = fg_enc_have_prev_ && !fg_enc_reset_ && fg_enc_depth_ && fg_enc_motion_ &&
+                              fg_scene_ && fg_prev_scene_ &&
+                              EnsureFrameInterpolator(fg_enc_depth_.width, fg_enc_depth_.height, NSUInteger(bw),
+                                                      NSUInteger(bh));
+      if (can_interp) {
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+        if (@available(macOS 26.0, iOS 26.0, *)) {
+          id<CAMetalDrawable> fg_drawable = [layer_ nextDrawable];
+          if (fg_drawable) {
+            id<MTLCommandBuffer> fg_cb = [queue_ commandBuffer];
+            id<MTLFXFrameInterpolator> fi = fg_interp_;
+            fi.colorTexture = fg_scene_;
+            fi.prevColorTexture = fg_prev_scene_;
+            fi.depthTexture = fg_enc_depth_;
+            fi.motionTexture = fg_enc_motion_;
+            fi.uiTexture = front;
+            fi.uiTextureComposited = YES;
+            fi.outputTexture = fg_out_;
+            fi.motionVectorScaleX = fg_enc_mv_scale_[0];
+            fi.motionVectorScaleY = fg_enc_mv_scale_[1];
+            fi.deltaTime = fg_enc_dt_;
+            fi.nearPlane = fg_enc_near_;
+            fi.farPlane = fg_enc_far_;
+            fi.fieldOfView = fg_enc_fov_;
+            fi.aspectRatio = fg_enc_aspect_;
+            fi.jitterOffsetX = fg_enc_jitter_[0];
+            fi.jitterOffsetY = fg_enc_jitter_[1];
+            fi.depthReversed = fg_enc_reversed_;
+            fi.shouldResetHistory = NO;
+            [fi encodeToCommandBuffer:fg_cb];
+            MTLRenderPassDescriptor* frp = [MTLRenderPassDescriptor renderPassDescriptor];
+            frp.colorAttachments[0].texture = fg_drawable.texture;
+            frp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            frp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+            frp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> fe = [fg_cb renderCommandEncoderWithDescriptor:frp];
+            const Rect fr = FitRect(bw, bh, pw, ph);
+            const bool fsame = fr.right - fr.left == bw && fr.bottom - fr.top == bh;
+            if (hdr_.on)
+              DrawHdrQuad(fe, fg_out_, float(bw), float(bh), {0, 0, bw, bh}, float(pw), float(ph), fr, !fsame,
+                          output_curve_, hdr_mode_);
+            else
+              DrawQuad(fe, MTLPixelFormatBGRA8Unorm, fg_out_, 0, float(bw), float(bh), {0, 0, bw, bh},
+                       float(pw), float(ph), fr, !fsame, output_curve_);
+            [fe endEncoding];
+            [fg_cb presentDrawable:fg_drawable];
+            [fg_cb commit];
+          }
+        }
+#endif
+      }
+      if (fg_scene_ && fg_prev_scene_ && fg_scene_.width == fg_prev_scene_.width &&
+          fg_scene_.height == fg_prev_scene_.height) {
+        id<MTLBlitCommandEncoder> pbl = [cmd_ blitCommandEncoder];
+        [pbl copyFromTexture:fg_scene_ toTexture:fg_prev_scene_];
+        [pbl endEncoding];
+        fg_enc_have_prev_ = true;
+      }
+    }
     id<CAMetalDrawable> drawable = nil;
     // (For the perf line: how long the encoding thread waits here.)
     const uint64_t wait_t0 = perf_.load(std::memory_order_relaxed) ? NowNs() : 0;
@@ -9160,6 +9604,72 @@ void main() {
     else
       [cmd_ presentDrawable:drawable];
     NotePresentation({bw, bh, pw, ph, r});
+  }
+
+  // Allocates scene/prev/depth/motion capture textures for MetalFX Frame Interpolation.
+  bool EnsureFrameGenCapture(int bw, int bh) {
+    if (bw <= 0 || bh <= 0) return false;
+    const NSUInteger w = NSUInteger(bw), h = NSUInteger(bh);
+    auto mk = [&](MTLPixelFormat pf, NSUInteger tw, NSUInteger th, MTLTextureUsage u) {
+      MTLTextureDescriptor* td =
+          [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:tw height:th mipmapped:NO];
+      td.storageMode = MTLStorageModePrivate;
+      td.usage = u;
+      return [dev_ newTextureWithDescriptor:td];
+    };
+    if (!fg_scene_ || fg_scene_.width != w || fg_scene_.height != h) {
+      for (id o : {(id)fg_scene_, (id)fg_prev_scene_, (id)fg_out_})
+        if (o) Keep(o);
+      const MTLTextureUsage cu = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+      fg_scene_ = mk(MTLPixelFormatBGRA8Unorm, w, h, cu);
+      fg_prev_scene_ = mk(MTLPixelFormatBGRA8Unorm, w, h, cu);
+      fg_out_ = mk(MTLPixelFormatBGRA8Unorm, w, h, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget);
+      fg_enc_have_prev_ = false;
+    }
+    if (scene_depth_ && (!fg_depth_ || fg_depth_.width != scene_depth_.width || fg_depth_.height != scene_depth_.height)) {
+      for (id o : {(id)fg_depth_, (id)fg_motion_})
+        if (o) Keep(o);
+      fg_depth_ = mk(MTLPixelFormatDepth32Float, scene_depth_.width, scene_depth_.height,
+                     MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+      fg_motion_ = mk(MTLPixelFormatRG16Float, scene_depth_.width, scene_depth_.height,
+                      MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    }
+    return fg_scene_ != nil && fg_prev_scene_ != nil && fg_out_ != nil;
+  }
+
+  bool EnsureFrameInterpolator(NSUInteger in_w, NSUInteger in_h, NSUInteger out_w, NSUInteger out_h) {
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+    if (@available(macOS 26.0, iOS 26.0, *)) {
+      if (fg_interp_) {
+        id<MTLFXFrameInterpolator> fi = fg_interp_;
+        if (fi.inputWidth == in_w && fi.inputHeight == in_h && fi.outputWidth == out_w && fi.outputHeight == out_h)
+          return true;
+      }
+      MTLFXFrameInterpolatorDescriptor* fd = [MTLFXFrameInterpolatorDescriptor new];
+      fd.colorTextureFormat = MTLPixelFormatBGRA8Unorm;
+      fd.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
+      fd.depthTextureFormat = MTLPixelFormatDepth32Float;
+      fd.motionTextureFormat = MTLPixelFormatRG16Float;
+      fd.uiTextureFormat = MTLPixelFormatBGRA8Unorm;
+      fd.inputWidth = in_w;
+      fd.inputHeight = in_h;
+      fd.outputWidth = out_w;
+      fd.outputHeight = out_h;
+      id<MTLFXFrameInterpolator> fi = [fd newFrameInterpolatorWithDevice:dev_];
+      if (!fi) {
+        WarnF("gfx: MetalFX frame interpolator %lux%lu -> %lux%lu unavailable\n", (unsigned long)in_w,
+              (unsigned long)in_h, (unsigned long)out_w, (unsigned long)out_h);
+        frame_gen_ = false;
+        return false;
+      }
+      fg_interp_ = fi;
+      std::fprintf(stderr, "gfx: MetalFX frame interpolator %lux%lu -> %lux%lu ready\n", (unsigned long)in_w,
+                   (unsigned long)in_h, (unsigned long)out_w, (unsigned long)out_h);
+      return true;
+    }
+#endif
+    (void)in_w, (void)in_h, (void)out_w, (void)out_h;
+    return false;
   }
 
   // One refresh at the display's highest rate, in seconds.
@@ -9841,7 +10351,27 @@ void main() {
   bool spatial_failed_ = false;
   bool scaler_failed_ = false, fx_reset_ = true;
   id<MTLTexture> motion_tex_ = nil, fx_depth_ = nil, fx_out_ = nil;
-  id<MTLRenderPipelineState> motion_pipe_ = nil;
+  id<MTLTexture> fx_reactive_ = nil, fx_prev_low_ = nil;
+  bool fx_have_prev_low_ = false;
+  id<MTLRenderPipelineState> motion_pipe_ = nil, motion_reactive_pipe_ = nil;
+  int drs_target_fps_ = 0, drs_over_ = 0, drs_under_ = 0;
+  float drs_max_scale_ = 1.0f;
+  double drs_ema_ms_ = 0.0;
+  float lod_bias_override_ = 0.0f;
+  bool has_lod_bias_override_ = false;
+  // MetalFX denoiser upscaling swap tracking & Frame Interpolation (macOS 26+).
+  Tex* dn_swapped_tex_ = nullptr;
+  id<MTLTexture> dn_swapped_orig_ = nil;
+  bool frame_gen_ = false;
+  id fg_interp_ = nil;  // id<MTLFXFrameInterpolator>
+  id<MTLTexture> fg_scene_ = nil, fg_prev_scene_ = nil, fg_out_ = nil;
+  id<MTLTexture> fg_depth_ = nil, fg_motion_ = nil;
+  double fg_last_t_ = 0.0;
+  __unsafe_unretained id<MTLTexture> fg_enc_depth_ = nil, fg_enc_motion_ = nil;
+  float fg_enc_near_ = 0.1f, fg_enc_far_ = 1000.0f, fg_enc_fov_ = 55.0f, fg_enc_aspect_ = 16.0f / 9.0f,
+        fg_enc_dt_ = 1.0f / 60.0f;
+  float fg_enc_jitter_[2] = {}, fg_enc_mv_scale_[2] = {};
+  bool fg_enc_reversed_ = false, fg_enc_reset_ = true, fg_enc_ready_ = false, fg_enc_have_prev_ = false;
   id<MTLComputePipelineState> taa_pipe_ = nil, rcas_pipe_ = nil;  // EnsureTaa; EnsureSharpen
   float sharpness_ = 0.5f;  // RECOMP_SHARPNESS
   OutputCurve output_curve_;  // RECOMP_OUTPUT_CURVE
@@ -10173,12 +10703,14 @@ void main() {
     int miss_cooldown = 0;   // frames remaining before JIT sleep may resume after a VBlank miss
     int heavy_cooldown = 0;  // frames remaining with 3-deep display pipelining under heavy load
     bool closed = false;
+    std::atomic<double> last_gpu_ms{0.0};
 
     void NoteWork(double s) {
       if (!(s > 0.0 && s < 0.2)) return;
       work_ring[work_idx] = s;
       work_idx = (work_idx + 1) & 15;
       if (work_count < 16) work_count++;
+      last_gpu_ms.store(s * 1e3, std::memory_order_relaxed);
     }
 
     double PeakWork() const {

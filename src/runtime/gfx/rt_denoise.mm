@@ -185,6 +185,18 @@ bool RtDenoiseSupported(id<MTLDevice> dev, std::string* why, float* min_scale, f
   return no("it needs macOS 26 or iOS 26");
 }
 
+bool FrameGenSupported(id<MTLDevice> dev) {
+  if (!dev) return false;
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+  if (@available(macOS 26.0, iOS 26.0, *)) {
+    return [MTLFXFrameInterpolatorDescriptor supportsDevice:dev];
+  }
+#endif
+  return false;
+}
+
+bool FrameGenSupportedHere() { return FrameGenSupported(MTLCreateSystemDefaultDevice()); }
+
 std::unique_ptr<RtDenoiser> RtDenoiser::Make(id<MTLDevice> dev, std::string* why) {
   if (!RtDenoiseSupported(dev, why)) return nullptr;
   auto m = std::make_unique<RtDenoiser>();
@@ -205,8 +217,11 @@ std::unique_ptr<RtDenoiser> RtDenoiser::Make(id<MTLDevice> dev, std::string* why
   return m;
 }
 
-bool RtDenoiser::Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_distance, std::vector<id>* retired) {
-  if (scaler_ && w == set_.w && h == set_.h && color == color_ && hit_distance == set_.hit_on) return true;
+bool RtDenoiser::Ensure(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, MTLPixelFormat color,
+                        bool hit_distance, std::vector<id>* retired) {
+  if (scaler_ && in_w == set_.w && in_h == set_.h && out_w == set_.out_w && out_h == set_.out_h && color == color_ &&
+      hit_distance == set_.hit_on)
+    return true;
   if (retired)
     for (id o : {scaler_, (id)motion_, (id)depth_, (id)albedo_, (id)normal_, (id)roughness_, (id)specular_, (id)hit_,
                  (id)reactive_, (id)depth_lit_})
@@ -214,7 +229,8 @@ bool RtDenoiser::Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_d
   scaler_ = nil;
   motion_ = depth_ = albedo_ = normal_ = roughness_ = specular_ = hit_ = reactive_ = depth_lit_ = nil;
   set_ = Set{};
-  if (!w || !h) return false;
+  if (!in_w || !in_h || !out_w || !out_h) return false;
+  const uint32_t w = in_w, h = in_h;
   if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, *)) {
     MTLFXTemporalDenoisedScalerDescriptor* sd = [MTLFXTemporalDenoisedScalerDescriptor new];
     sd.colorTextureFormat = color;
@@ -231,13 +247,16 @@ bool RtDenoiser::Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_d
     sd.denoiseStrengthMaskTextureEnabled = NO;
     sd.transparencyOverlayTextureEnabled = NO;
     sd.autoExposureEnabled = YES;
+    sd.requiresSynchronousInitialization = YES;
     sd.outputTextureFormat = color;
-    sd.inputWidth = sd.outputWidth = w;
-    sd.inputHeight = sd.outputHeight = h;
+    sd.inputWidth = in_w;
+    sd.inputHeight = in_h;
+    sd.outputWidth = out_w;
+    sd.outputHeight = out_h;
     id<MTLFXTemporalDenoisedScaler> sc = [sd newTemporalDenoisedScalerWithDevice:dev_];
     if (!sc) {
-      std::fprintf(stderr, "gfx: MetalFX's denoiser for %ux%u (pixel format %lu) could not be made\n", w, h,
-                   (unsigned long)color);
+      std::fprintf(stderr, "gfx: MetalFX's denoiser for %ux%u -> %ux%u (pixel format %lu) could not be made\n", in_w,
+                   in_h, out_w, out_h, (unsigned long)color);
       return false;
     }
     // The reactive mask's usage has a new name from macOS 27 and iOS 27 on;
@@ -281,9 +300,11 @@ bool RtDenoiser::Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_d
     set_.depth_lit = depth_lit_;
     set_.w = w;
     set_.h = h;
+    set_.out_w = out_w;
+    set_.out_h = out_h;
     set_.hit_on = hit_distance;
-    std::fprintf(stderr, "gfx: MetalFX's denoiser %ux%u (pixel format %lu)%s\n", w, h, (unsigned long)color,
-                 hit_distance ? ", with the reflections' hit distance" : "");
+    std::fprintf(stderr, "gfx: MetalFX's denoiser %ux%u -> %ux%u (pixel format %lu)%s\n", in_w, in_h, out_w, out_h,
+                 (unsigned long)color, hit_distance ? ", with the reflections' hit distance" : "");
     return true;
   }
   return false;
@@ -291,7 +312,7 @@ bool RtDenoiser::Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_d
 
 id<MTLTexture> RtDenoiser::NewOutput(MTLTextureUsage extra) const {
   if (!scaler_) return nil;
-  return PrivateTexture(dev_, color_, set_.w, set_.h, extra | OutputUsage());
+  return PrivateTexture(dev_, color_, set_.out_w, set_.out_h, extra | OutputUsage());
 }
 
 void RtDenoiser::EncodeGuides(id<MTLCommandBuffer> cmd, const Set& t, id<MTLTexture> albedo, id<MTLTexture> normal,

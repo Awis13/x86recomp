@@ -106,6 +106,10 @@ struct RtDenoiseFrame {
 // where asked). False with why (where asked) otherwise.
 bool RtDenoiseSupported(id<MTLDevice> dev, std::string* why = nullptr, float* min_scale = nullptr,
                         float* max_scale = nullptr);
+// Whether MetalFX Frame Interpolation (MTLFXFrameInterpolator, macOS 26+) is
+// supported by `dev` (or the default GPU).
+bool FrameGenSupported(id<MTLDevice> dev);
+bool FrameGenSupportedHere();
 
 class RtDenoiser {
  public:
@@ -123,6 +127,7 @@ class RtDenoiser {
     __unsafe_unretained id<MTLTexture> albedo = nil, normal = nil, roughness = nil, specular = nil, hit = nil,
                                        reactive = nil, depth_lit = nil;
     uint32_t w = 0, h = 0;
+    uint32_t out_w = 0, out_h = 0;
     bool hit_on = false;
   };
 
@@ -133,7 +138,11 @@ class RtDenoiser {
   // the hit distance input or not (remade, history and all, when any of
   // these changes: the objects let go added to `retired` where given).
   // False if MetalFX cannot make it (said on stderr).
-  bool Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_distance, std::vector<id>* retired = nullptr);
+  bool Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_distance, std::vector<id>* retired = nullptr) {
+    return Ensure(w, h, w, h, color, hit_distance, retired);
+  }
+  bool Ensure(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, MTLPixelFormat color, bool hit_distance,
+              std::vector<id>* retired = nullptr);
   const Set& Current() const { return set_; }
   MTLPixelFormat ColorFormat() const { return color_; }
   // The usage MetalFX asks of the colour it reads (after Ensure).

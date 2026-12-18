@@ -547,6 +547,17 @@ int DenoiseChecks(const Gpu& g, RtDenoiser* dn) {
                   before, after);
     fails += Check(std::fabs(before - 0.2) < 0.02 && std::fabs(after - 0.8) < 0.02, what);
   }
+  {
+    // Combined denoising + 2x upscaling (64x64 -> 128x128) on MetalFX.
+    std::vector<id> retired;
+    const bool ok = dn->Ensure(kW, kH, kW * 2, kH * 2, MTLPixelFormatRGBA16Float, true, &retired);
+    id<MTLTexture> out_up = ok ? dn->NewOutput(MTLTextureUsageShaderRead) : nil;
+    fails += Check(ok && out_up && out_up.width == kW * 2 && out_up.height == kH * 2 &&
+                       dn->Current().w == kW && dn->Current().out_w == kW * 2,
+                   "denoiser + 2x upscaling (64x64 -> 128x128)");
+    std::printf("MetalFX frame interpolation supported: %s\n",
+                recomp::gfx::FrameGenSupported(g.dev) ? "yes" : "no");
+  }
   return fails;
 }
 
