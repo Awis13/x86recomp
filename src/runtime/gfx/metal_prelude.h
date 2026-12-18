@@ -41,7 +41,8 @@ int r_hi(uint w) { return int(w) >> 16; }
 vec4 r_fetch(int slot) {
   ivec4 d = r_in[slot];
   if (d.z < 0) return vec4(0.0, 0.0, 0.0, 1.0);
-  int b = d.x + gl_VertexIndex * d.y;
+  int elem = d.w == 0 ? gl_VertexIndex : (d.w == 1 ? gl_InstanceIndex : gl_InstanceIndex / d.w);
+  int b = d.x + elem * d.y;
   uint w = r_word(b);
   switch (d.z) {
     case 0: return vec4(uintBitsToFloat(w), 0.0, 0.0, 1.0);
