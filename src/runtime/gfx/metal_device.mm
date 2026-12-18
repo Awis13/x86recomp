@@ -550,13 +550,12 @@ class MetalDevice final : public Device {
         WarnF("gfx: Metal HUD %s for the game layer\n", *hud == '1' ? "on" : "off");
       }
 #endif
-      // RECOMP_DRAWABLES=2|3: the layer's queue of drawables (3 by
-      // default). With vsync, every queued drawable is a refresh of input
-      // lag; 2 keeps it short.
+      // RECOMP_DRAWABLES=2|3: the layer's queue of drawables (2 by default
+      // for low input-to-display latency; 3 adds a refresh of queuing).
       if (const char* e = std::getenv("RECOMP_DRAWABLES"))
         layer_.maximumDrawableCount = std::clamp(std::atoi(e), 2, 3);
       else
-        layer_.maximumDrawableCount = 3;
+        layer_.maximumDrawableCount = 2;
       // Constant buffers' offset alignment: 256 bytes on Mac GPUs, less on
       // Apple's.
       uniform_align_ = [dev_ supportsFamily:MTLGPUFamilyApple1] ? 16 : 256;
@@ -573,15 +572,22 @@ class MetalDevice final : public Device {
         const char* hidden = std::getenv("GTAIV_HIDDEN");
         if (e && *e == '1' && !(hidden && *hidden == '1')) StartDisplayLink();
       }
-      // RECOMP_FRAMES_IN_FLIGHT=1..kSlots: how many frames the CPU may
-      // record ahead of the GPU (kSlots by default). Fewer: less latency
-      // between input and picture, more: more overlap.
-      const char* pp = std::getenv("RECOMP_PACE_PRESENT");
-      pace_present_ = pp && *pp == '1';
-      int in_flight = kSlots;
+      // RECOMP_PACE_PRESENT=0|1 (unset: auto — paces on display presentation
+      // when vsync is active, and on GPU completion when vsync is off so
+      // uncapped frame rates stay unrestricted).
+      if (const char* pp = std::getenv("RECOMP_PACE_PRESENT"))
+        pace_present_mode_ = (*pp == '1') ? 1 : 0;
+      // RECOMP_FRAMES_IN_FLIGHT=1..kSlots: how many frames may be in flight
+      // ahead of completion/presentation (2 by default for low latency while
+      // sustaining full refresh under macOS WindowServer compositing).
+      in_flight_ = 2;
       if (const char* e = std::getenv("RECOMP_FRAMES_IN_FLIGHT"))
-        in_flight = std::clamp(std::atoi(e), 1, int(kSlots));
-      frames_free_ = dispatch_semaphore_create(in_flight);
+        in_flight_ = std::clamp(std::atoi(e), 1, int(kSlots));
+      // RECOMP_LOW_LATENCY=0|1 (default 1): waits for the next frame slot at
+      // the end of Present() before the game samples the next frame's input,
+      // and adds an adaptive just-in-time start delay under vsync.
+      if (const char* ll = std::getenv("RECOMP_LOW_LATENCY"))
+        low_latency_ = (*ll != '0');
       // One arena chunk per frame slot, made ahead: a slot's first frame
       // takes one, and EndFrame makes another for a slot that fills past 3/4
       // (a chunk a device makes is resident for its lifetime).
@@ -779,6 +785,11 @@ class MetalDevice final : public Device {
     // the one running on each queue is waited for (quitting while loading,
     // hundreds are queued).
     closing_ = true;
+    {
+      std::lock_guard<std::mutex> pl(pace_->mu);
+      pace_->closed = true;
+    }
+    pace_->cv.notify_all();
     shader_jobs_.Close();
     // No more pipelines kept for the archive, its saves stopped but for the
     // last one below (on iOS and tvOS they run on AheadQueue, drained
@@ -851,8 +862,8 @@ class MetalDevice final : public Device {
   bool TakePresentLatency(double* median, double* p99) override {
     std::vector<double> d;
     {
-      std::lock_guard<std::mutex> l(shown_mu_);
-      d.swap(latency_);
+      std::lock_guard<std::mutex> l(shown_->mu);
+      d.swap(shown_->latency);
     }
     if (d.empty()) return false;
     std::sort(d.begin(), d.end());
@@ -864,10 +875,11 @@ class MetalDevice final : public Device {
   bool TakeShownIntervals(double* median, double* p99, double* max) override {
     std::vector<double> d;
     {
-      std::lock_guard<std::mutex> l(shown_mu_);
-      for (size_t i = 1; i < shown_.size(); i++)
-        if (shown_[i] > shown_[i - 1]) d.push_back((shown_[i] - shown_[i - 1]) * 1e3);
-      if (!shown_.empty()) shown_.erase(shown_.begin(), shown_.end() - 1);
+      std::lock_guard<std::mutex> l(shown_->mu);
+      for (size_t i = 1; i < shown_->shown.size(); i++)
+        if (shown_->shown[i] > shown_->shown[i - 1])
+          d.push_back((shown_->shown[i] - shown_->shown[i - 1]) * 1e3);
+      if (!shown_->shown.empty()) shown_->shown.erase(shown_->shown.begin(), shown_->shown.end() - 1);
     }
     if (d.empty()) return false;
     std::sort(d.begin(), d.end());
@@ -1515,7 +1527,8 @@ class MetalDevice final : public Device {
     __unsafe_unretained id<MTLTexture> front = front_;
     const int bw = bb_w_, bh = bb_h_;
     const bool scene = first_scene_;
-    Rec([=, this] { Show(front, bw, bh, 0, scene); });
+    const uint64_t cur_serial = serial_;
+    Rec([=, this] { Show(front, bw, bh, 0, scene, -1, cur_serial); });
     EndFrame();
   }
 
@@ -1647,8 +1660,11 @@ class MetalDevice final : public Device {
   }
 
   void Present() override {
-    std::lock_guard<std::recursive_mutex> l(mu_);
+    uint64_t submitted_serial = 0;
+    bool pace_after = false;
+    bool vsync_now = false;
     {
+      std::lock_guard<std::recursive_mutex> l(mu_);
       FirstScene();
       EndBoostLate();
       // The flight recorder (flight_recorder.h): the frame as shown and the
@@ -1685,8 +1701,13 @@ class MetalDevice final : public Device {
       // upscaler (off, SMAA: no composite) there is none, and all is lifted.
       const int hdr_mode = upscaler_ == Upscaler::Off || upscaler_ == Upscaler::Smaa ? 2 : hdr_snap_ ? 1 : 0;
       hdr_snap_ = false;
+      const uint64_t cur_serial = serial_;
+      const double frame_cpu_s = frame_start_t_ > 0.0 && t_present > frame_start_t_
+                                     ? (t_present - frame_start_t_)
+                                     : 0.0;
+      frame_cpu_s_ = frame_cpu_s;
       Rec([=, this] {
-        Show(shown, bw, bh, t_present, scene, hdr_mode);
+        Show(shown, bw, bh, t_present, scene, hdr_mode, cur_serial);
         if (rec) RecordFrame(rec, shown, bw, bh, rec_mask, rec_frame, t_present);
       });
       // The frame's local lights are over with it (SetRtLights).
@@ -1701,8 +1722,12 @@ class MetalDevice final : public Device {
       if (frame_upload_bytes_ > (8u << 20))
         std::fprintf(stderr, "gfx: frame uploaded %.1f MB of textures\n", frame_upload_bytes_ / 1048576.0);
       frame_upload_bytes_ = 0;
+      submitted_serial = serial_;
+      vsync_now = vsync_;
       EndFrame();
+      pace_after = low_latency_ && !sync_;
     }
+    if (pace_after) PaceAfterPresent(submitted_serial, vsync_now);
   }
 
   // The frame log's lines of a presented frame (frame_log.h), at Present on
@@ -7152,7 +7177,7 @@ void main() {
     // frame's recording starts when the first of its waits is over: a frame
     // a readback cut comes here again.)
     const uint64_t wait_t0 = perf_ || frame_log_ ? NowNs() : 0;
-    dispatch_semaphore_wait(frames_free_, DISPATCH_TIME_FOREVER);
+    WaitForFrameSlot(serial_ + 1, vsync_);
     if (wait_t0) {
       const uint64_t got = NowNs();
       const uint64_t waited = got - wait_t0;
@@ -7166,6 +7191,8 @@ void main() {
           c.begun_ns = got;
       }
     }
+    const double wake_t = last_pace_return_t_.exchange(0.0, std::memory_order_relaxed);
+    frame_start_t_ = wake_t > 0.0 ? wake_t : CACurrentMediaTime();
     frame_first_pass_ = true;
     slot_ = (slot_ + 1) % kSlots;
     // The slot's last frame is done: a frame that took more (a level's
@@ -7272,11 +7299,14 @@ void main() {
     RtEndFrame(false);
     const uint64_t serial = serial_;
     const bool presented = presented_;
+    const double frame_cpu_s = frame_cpu_s_;
     presented_ = false;
     frame_open_ = false;
+    frame_start_t_ = 0.0;
+    frame_cpu_s_ = 0.0;
     draw_serial_.store(serial_ + 1, std::memory_order_release);
     const FrameLogRay ray = frame_log_ray_;
-    Rec([this, serial, presented, ray] { EncodeEndFrame(serial, presented, ray); });
+    Rec([this, serial, presented, frame_cpu_s, ray] { EncodeEndFrame(serial, presented, frame_cpu_s, ray); });
     Flush();
   }
 
@@ -7294,7 +7324,7 @@ void main() {
   uint32_t frame_log_lights_ = 0;   // encoding thread: the frame's MlAt pass's lights on screen
 
   // On the encoding thread: commits the frame's command buffers.
-  void EncodeEndFrame(uint64_t serial, bool presented, FrameLogRay ray) {
+  void EncodeEndFrame(uint64_t serial, bool presented, double frame_cpu_s, FrameLogRay ray) {
     if (frame_log_ && presented) {
       FrameLogLine("r %llu %u %u %u %u %u", (unsigned long long)serial, ray.instances, ray.builds, ray.captured,
                    frame_log_lights_, ray.fwd_draws);
@@ -7303,13 +7333,9 @@ void main() {
     if (upload_blit_) [upload_blit_ endEncoding];
     upload_blit_ = nil;
     [upload_cb_ commit];
-    dispatch_semaphore_t sem = frames_free_;
-    // RECOMP_PACE_PRESENT: a frame that showed a drawable frees its slot
-    // when the display shows it (Show), not when the GPU is done, so the
-    // CPU never runs more frames ahead of the screen than are in flight
-    // (DXVK's frame latency limit): no growing queue to the display.
-    const bool freed_by_display = pace_present_ && frame_drawable_;
+    const bool has_drawable = frame_drawable_;
     frame_drawable_ = false;
+    std::shared_ptr<PaceState> pace = pace_;
     std::atomic<uint64_t>* completed = &completed_;
     std::atomic<uint64_t>* gpu_ns = &gpu_ns_;
     std::atomic<uint64_t>* gpu_frames = &gpu_frames_;
@@ -7340,7 +7366,18 @@ void main() {
       uint64_t c = completed->load();
       while (c < serial && !completed->compare_exchange_weak(c, serial)) {
       }
-      if (!freed_by_display) dispatch_semaphore_signal(sem);
+      {
+        std::lock_guard<std::mutex> l(pace->mu);
+        if (serial > pace->gpu_done) pace->gpu_done = serial;
+        if (!has_drawable && serial > pace->disp_done) pace->disp_done = serial;
+        if (presented) {
+          // Pure CPU record + GPU execution time (plus ~0.8 ms encode/submit
+          // overhead), independent of drawable/compositor queuing waits.
+          const double work_s = frame_cpu_s + (t > 0.0 ? t : 0.0) + 0.0008;
+          pace->NoteWork(work_s);
+        }
+      }
+      pace->cv.notify_all();
     }];
     [cmd_ commit];
     pass_no_ = 0;
@@ -8981,7 +9018,7 @@ void main() {
   // latency from that call to the display (0: not measured).
   // hdr_mode: Auto HDR's (quad_hdr_fs's r[2].w), -1 the last frame's.
   void Show(__unsafe_unretained id<MTLTexture> front, int bw, int bh, double t_present = 0,
-            bool scene = false, int hdr_mode = -1) {
+            bool scene = false, int hdr_mode = -1, uint64_t enc_serial = 0) {
     if (hdr_mode >= 0) hdr_mode_ = hdr_mode;
     // (The frame log has an "s" line for every image handed here, shown or
     // not: a frame that got no drawable is written as dropped, 0, so that a
@@ -9054,26 +9091,37 @@ void main() {
     DrawAchievementOverlay(e, pw, ph, scale, scene);
     [e endEncoding];
     // When the display really showed it (what Metal's HUD graphs).
-    std::mutex* mu = &shown_mu_;
-    std::vector<double>* shown = &shown_;
-    std::vector<double>* latency = &latency_;
-    dispatch_semaphore_t slot = pace_present_ ? frames_free_ : nullptr;
+    std::shared_ptr<PaceState> pace = pace_;
+    std::shared_ptr<ShownStats> st = shown_;
     frame_drawable_ = true;
     [drawable addPresentedHandler:^(id<MTLDrawable> shown_drawable) {
-      if (slot) dispatch_semaphore_signal(slot);  // RECOMP_PACE_PRESENT
       const double t = shown_drawable.presentedTime;
       FrameLogLine("s %.4f", t);  // (the frame log's; 0: dropped)
+      {
+        std::lock_guard<std::mutex> l(pace->mu);
+        if (enc_serial > pace->disp_done) pace->disp_done = enc_serial;
+        if (t > 0) {
+          if (pace->last_present_t > 0) {
+            const double dt = t - pace->last_present_t;
+            if (dt >= 0.0035 && dt <= 0.025)
+              pace->refresh_s = pace->refresh_s > 0.0 ? (pace->refresh_s * 0.85 + dt * 0.15) : dt;
+          }
+          pace->last_present_t = t;
+        }
+      }
+      pace->cv.notify_all();
       if (t <= 0) return;  // dropped
-      std::lock_guard<std::mutex> l(*mu);
-      shown->push_back(t);
-      if (t_present > 0 && t > t_present) latency->push_back((t - t_present) * 1e3);
+      std::lock_guard<std::mutex> l(st->mu);
+      st->shown.push_back(t);
+      if (t_present > 0 && t > t_present) st->latency.push_back((t - t_present) * 1e3);
     }];
-    // With vsync, shown no sooner than one refresh of the fastest rate
-    // after the last: a variable-refresh display (ProMotion, Adaptive-Sync
-    // set to Variable) then shows each frame when it is ready instead of
-    // on a fixed 120 Hz grid (an 85 fps game shown 8.3 or 16.7 ms apart).
-    if (vsync_ && !link_on_)
-      [cmd_ presentDrawable:drawable afterMinimumDuration:MinFrameDuration()];
+    // On high-refresh VRR displays (ProMotion >= 90 Hz) with vsync, ask for
+    // 0.9 of the fastest refresh period so each frame presents as soon as
+    // ready without risking a VBlank skip from display-clock drift. On fixed
+    // 60 Hz displays, displaySyncEnabled already paces cleanly to VBlank.
+    const double min_dur = MinFrameDuration();
+    if (vsync_ && !link_on_ && min_dur < 0.012)
+      [cmd_ presentDrawable:drawable afterMinimumDuration:min_dur * 0.9];
     else
       [cmd_ presentDrawable:drawable];
     NotePresentation({bw, bh, pw, ph, r});
@@ -10077,15 +10125,113 @@ void main() {
     if (link_thread_.joinable()) link_thread_.join();
     link_on_ = false;
   }
-  bool pace_present_ = false;   // RECOMP_PACE_PRESENT=1
+  struct PaceState {
+    std::mutex mu;
+    std::condition_variable cv;
+    uint64_t gpu_done = 0;
+    uint64_t disp_done = 0;
+    double last_present_t = 0.0;
+    double refresh_s = 0.0;
+    double work_ring[16] = {};
+    int work_idx = 0;
+    int work_count = 0;
+    bool closed = false;
+
+    void NoteWork(double s) {
+      if (!(s > 0.0 && s < 0.2)) return;
+      work_ring[work_idx] = s;
+      work_idx = (work_idx + 1) & 15;
+      if (work_count < 16) work_count++;
+    }
+
+    double PeakWork() const {
+      double m = 0.0;
+      for (int i = 0; i < work_count; i++) m = std::max(m, work_ring[i]);
+      return m;
+    }
+  };
+  struct ShownStats {
+    std::mutex mu;
+    std::vector<double> shown;
+    std::vector<double> latency;  // ms from the game's Present to the display
+  };
+
+  bool UseDisplayPace(bool vsync_now) const {
+    if (link_on_) return false;
+    if (pace_present_mode_ == 0) return false;
+    if (pace_present_mode_ == 1) return true;
+    return vsync_now;
+  }
+
+  void WaitForFrameSlot(uint64_t next_serial, bool vsync_now) {
+    const uint64_t need_arena = next_serial > uint64_t(kSlots) ? next_serial - uint64_t(kSlots) : 0;
+    const uint64_t need_pace = next_serial > uint64_t(in_flight_) ? next_serial - uint64_t(in_flight_) : 0;
+    if (need_arena == 0 && need_pace == 0) return;
+    const uint64_t need_gpu = std::max(need_arena, need_pace);
+    const bool disp_pace = UseDisplayPace(vsync_now);
+    std::unique_lock<std::mutex> l(pace_->mu);
+    pace_->cv.wait(l, [&] { return pace_->closed || pace_->gpu_done >= need_gpu; });
+    if (disp_pace && !pace_->closed && pace_->disp_done < need_pace) {
+      // Bounded wait on display presentation so minimizing/occluding the
+      // window mid-frame can never deadlock the render thread.
+      pace_->cv.wait_for(l, std::chrono::milliseconds(100),
+                         [&] { return pace_->closed || pace_->disp_done >= need_pace; });
+    }
+  }
+
+  // Low-latency pacing at the end of Present() (called with mu_ unlocked):
+  // 1. Wait for a slot for the next frame BEFORE returning to the game so
+  //    BeginFrame() does not stall after the next frame's input was sampled.
+  // 2. Under vsync, apply an adaptive just-in-time start delay anchored to
+  //    recent hardware presentation timestamps so the next frame's input is
+  //    sampled as late as safely possible before the next compositor latch.
+  void PaceAfterPresent(uint64_t submitted_serial, bool vsync_now) {
+    const uint64_t wait_t0 = perf_.load(std::memory_order_relaxed) ? NowNs() : 0;
+    WaitForFrameSlot(submitted_serial + 1, vsync_now);
+    if (UseDisplayPace(vsync_now)) {
+      double last_pt = 0.0, refresh_s = 0.0, peak_work = 0.0;
+      {
+        std::lock_guard<std::mutex> l(pace_->mu);
+        if (!pace_->closed) {
+          last_pt = pace_->last_present_t;
+          refresh_s = pace_->refresh_s;
+          peak_work = pace_->PeakWork();
+        }
+      }
+      if (last_pt > 0.0 && peak_work > 0.0) {
+        const double period = (refresh_s >= 0.0035 && refresh_s <= 0.025) ? refresh_s : MinFrameDuration();
+        // Safety cushion before the next VBlank/compositor deadline (4.0 ms
+        // at 60 Hz, ~2.5 ms at 120 Hz) to absorb per-frame jitter cleanly.
+        const double safety = std::clamp(period * 0.24, 0.0025, 0.0040);
+        const double needed = peak_work + safety;
+        const double now = CACurrentMediaTime();
+        if (needed < period - 0.0005 && now - last_pt < period * 2.5) {
+          double next_vblank = last_pt + period;
+          while (next_vblank <= now) next_vblank += period;
+          const double sleep_s = (next_vblank - needed) - now;
+          if (sleep_s > 0.0005 && sleep_s < period) {
+            SDL_DelayPrecise(uint64_t(sleep_s * 1e9));
+          }
+        }
+      }
+    }
+    last_pace_return_t_.store(CACurrentMediaTime(), std::memory_order_relaxed);
+    if (wait_t0) {
+      std::lock_guard<std::recursive_mutex> l(mu_);
+      if (perf_) pc_.slot_wait_ns += NowNs() - wait_t0;
+    }
+  }
+
+  int pace_present_mode_ = -1;  // -1 auto (on with vsync), 0 off, 1 forced on
+  int in_flight_ = 2;           // RECOMP_FRAMES_IN_FLIGHT (default 2)
+  bool low_latency_ = true;     // RECOMP_LOW_LATENCY (default 1)
   bool frame_drawable_ = false; // encoding thread: this frame showed a drawable
-  // Times the display showed frames (presented handlers), for
-  // TakeShownIntervals.
-  std::mutex shown_mu_;
-  std::vector<double> shown_;
-  std::vector<double> latency_;  // ms from the game's Present to the display
+  double frame_start_t_ = 0.0;  // CACurrentMediaTime() when the open frame started
+  double frame_cpu_s_ = 0.0;    // CPU work of the presented frame before Present()
+  std::atomic<double> last_pace_return_t_{0.0};
+  std::shared_ptr<PaceState> pace_ = std::make_shared<PaceState>();
+  std::shared_ptr<ShownStats> shown_ = std::make_shared<ShownStats>();
   size_t frame_upload_bytes_ = 0;  // texture data uploaded since the last Present
-  dispatch_semaphore_t frames_free_ = nil;
   // Guest memory read in place (MapSharedMemory).
   id<MTLBuffer> shared_buf_ = nil;
   const uint8_t* shared_lo_ = nullptr;
