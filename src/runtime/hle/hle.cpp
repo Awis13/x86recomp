@@ -49,6 +49,20 @@ struct Slot {
 
 std::mutex g_slots_mu;  // serialises AddSlot
 std::deque<Slot> g_slots;  // under g_slots_mu; stable refs
+std::recursive_mutex g_graphics_mu;
+std::once_flag g_hle_env_once;
+const char* g_trace_filter = nullptr;
+double g_slow_ms = 0.0;
+bool g_slow_on = false;
+
+void InitHleEnv() {
+  std::call_once(g_hle_env_once, [] {
+    g_trace_filter = Env("TRACE_FILTER");
+    const char* e = Env("HLE_SLOW");
+    g_slow_ms = e ? std::atof(e) : 0.0;
+    g_slow_on = g_slow_ms > 0.0;
+  });
+}
 
 // CallThunk's view of g_slots, read without a lock (it runs on every
 // import call): index = (thunk - kThunkBase) / kThunkStride. AddSlot
@@ -74,6 +88,7 @@ gaddr ThunkBase() { return g_proc->x64 ? kThunkBase64 : kThunkBase; }
 gaddr ModuleRegion() { return g_proc->x64 ? kModuleRegion64 : kModuleRegion; }
 
 gaddr AddSlot(const std::string& dll, const std::string& name) {
+  InitHleEnv();
   std::lock_guard<std::mutex> l(g_slots_mu);
   for (size_t i = 0; i < g_slots.size(); i++)
     if (g_slots[i].dll == dll && g_slots[i].name == name)
@@ -184,20 +199,6 @@ void CallThunk(Ctx& c, gaddr thunk) {
            "x64 guests (HLE64) (return address %08llX)",
            s->dll.c_str(), s->name.c_str(), ret);
   const Def& d = *s->def;
-  // <ID>_TRACE_FILTER=mss32 (substring of "dll!name") narrows the trace.
-  static const char* filter = Env("TRACE_FILTER");
-  const bool trace = g_trace && (!filter || (s->dll + "!" + s->name).find(filter) !=
-                                                std::string::npos);
-  if (trace) {
-    std::string args;
-    for (int i = 0; i < std::max(d.nargs, 0) && i < 8; i++) {
-      char buf[24];
-      std::snprintf(buf, sizeof buf, i ? ", %llX" : "%llX", (unsigned long long)Arg(c, i));
-      args += buf;
-    }
-    TraceF("[%04X] %s!%s(%s) from %08llX\n", CurrentThread()->tid,
-           s->dll.c_str(), s->name.c_str(), args.c_str(), ret);
-  }
   // For hang dumps: which import this thread is inside (innermost). A
   // guest exception's unwind (GuestResume) may leave through the handler,
   // so this is undone on the way out either way.
@@ -215,30 +216,41 @@ void CallThunk(Ctx& c, gaddr thunk) {
       t_wd_hle_ret = saved_ret;
     }
   };
-  // <ID>_HLE_SLOW=ms: calls that took longer are logged, with the time
-  // spent waiting for the graphics lock.
-  static const double slow_ms = [] {
-    const char* e = Env("HLE_SLOW");
-    return e ? std::atof(e) : 0.0;
-  }();
-  uint64_t t0 = slow_ms > 0 ? platform::MonotonicNs() : 0, t_locked = t0;
   uint64_t r;
-  {
+  if (!g_trace && !g_slow_on && !s->graphics) [[likely]] {
     Inside inside(s->name.c_str(), ret);
-    static std::recursive_mutex graphics_mu;
-    std::unique_lock<std::recursive_mutex> gl;
-    if (s->graphics) gl = std::unique_lock<std::recursive_mutex>(graphics_mu);
-    if (t0) t_locked = platform::MonotonicNs();
     r = d.fn(c);
+  } else {
+    // <ID>_TRACE_FILTER=mss32 (substring of "dll!name") narrows the trace.
+    const bool trace = g_trace && (!g_trace_filter || (s->dll + "!" + s->name).find(g_trace_filter) !=
+                                                          std::string::npos);
+    if (trace) {
+      std::string args;
+      for (int i = 0; i < std::max(d.nargs, 0) && i < 8; i++) {
+        char buf[24];
+        std::snprintf(buf, sizeof buf, i ? ", %llX" : "%llX", (unsigned long long)Arg(c, i));
+        args += buf;
+      }
+      TraceF("[%04X] %s!%s(%s) from %08llX\n", CurrentThread()->tid,
+             s->dll.c_str(), s->name.c_str(), args.c_str(), ret);
+    }
+    uint64_t t0 = g_slow_on ? platform::MonotonicNs() : 0, t_locked = t0;
+    {
+      Inside inside(s->name.c_str(), ret);
+      std::unique_lock<std::recursive_mutex> gl;
+      if (s->graphics) gl = std::unique_lock<std::recursive_mutex>(g_graphics_mu);
+      if (t0) t_locked = platform::MonotonicNs();
+      r = d.fn(c);
+    }
+    if (t0) {
+      const uint64_t t1 = platform::MonotonicNs();
+      if (double(t1 - t0) / 1e6 > g_slow_ms)
+        std::fprintf(stderr, "slow: thread %04X %s %.1f ms (graphics lock wait %.1f ms) from %08llX\n",
+                     CurrentThread()->tid, s->name.c_str(), double(t1 - t0) / 1e6,
+                     double(t_locked - t0) / 1e6, ret);
+    }
+    if (trace) TraceF("[%04X]   -> %llX\n", CurrentThread()->tid, (unsigned long long)r);
   }
-  if (t0) {
-    const uint64_t t1 = platform::MonotonicNs();
-    if (double(t1 - t0) / 1e6 > slow_ms)
-      std::fprintf(stderr, "slow: thread %04X %s %.1f ms (graphics lock wait %.1f ms) from %08llX\n",
-                   CurrentThread()->tid, s->name.c_str(), double(t1 - t0) / 1e6,
-                   double(t_locked - t0) / 1e6, ret);
-  }
-  if (trace) TraceF("[%04X]   -> %llX\n", CurrentThread()->tid, (unsigned long long)r);
   if (x64) {
     c.rax = r;
     c.rsp += 8;  // the caller pops its own arguments

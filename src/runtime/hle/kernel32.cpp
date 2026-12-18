@@ -112,6 +112,7 @@ GuestHeap* FindHeap(gaddr handle) {
 void SetEnvironmentBlock(const std::vector<std::string>& vars);
 
 void InitKernel32State() {
+  if (const char* e = Env("WAIT_LOG"); e && std::atof(e) > 0.0) g_wait_log_on = true;
   Process& p = *g_proc;
   g_process_heap = NewHeap(1u << 20, 0);
   if (!g_process_heap) FatalF("cannot create the process heap");
@@ -1113,10 +1114,8 @@ std::shared_ptr<CsSemaphore> CsSemaphoreFor(gaddr cs) {
 struct CsLayout {
   uint32_t lock_count, recursion, owner, spin, size;
 };
-const CsLayout& Cs() {
-  static const CsLayout k32{4, 8, 12, 20, 24}, k64{8, 0xC, 0x10, 0x20, 40};
-  return g_proc->x64 ? k64 : k32;
-}
+constexpr CsLayout kCs32{4, 8, 12, 20, 24}, kCs64{8, 0xC, 0x10, 0x20, 40};
+inline const CsLayout& Cs() { return g_proc->x64 ? kCs64 : kCs32; }
 
 uint32_t* CsField(gaddr cs, uint32_t off) {
   return reinterpret_cast<uint32_t*>(GPtr(cs + off));
@@ -1732,6 +1731,8 @@ HLE("kernel32.dll", GetLocaleInfoW, 4) { return LocaleInfo(c, true); }
 
 namespace recomp {
 
+bool g_wait_log_on = false;
+
 static double WaitLogMs() {
   static const double ms = [] {
     const char* e = Env("WAIT_LOG");
@@ -1740,12 +1741,13 @@ static double WaitLogMs() {
   return ms;
 }
 
-WaitLog::WaitLog(const Ctx& c, const char* w, uint64_t o)
-    : what(w), object(o), caller(WaitLogMs() > 0 ? Rd32(c.esp) : 0), esp(c.esp),
-      t0(WaitLogMs() > 0 ? platform::MonotonicNs() : 0) {}
+void WaitLog::Start(const Ctx& c) {
+  caller = Rd32(c.esp);
+  esp = c.esp;
+  t0 = platform::MonotonicNs();
+}
 
-WaitLog::~WaitLog() {
-  if (!t0) return;
+void WaitLog::Finish() {
   const double ms = double(platform::MonotonicNs() - t0) / 1e6;
   if (ms <= WaitLogMs()) return;
   // Callers further up, guessed: stack words that point into the image.

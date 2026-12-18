@@ -1540,15 +1540,17 @@ class MetalRtScene final : public RtScene {
     }
     // The triangles and primitive data made on the CPU, kept by `key` for
     // the next frames' draws of the same (their positions alone change):
-    // gathering the UVs took 10-25 ns a triangle, every frame.
+    // gathering the UVs took 10-25 ns a triangle, every frame. Also caches
+    // opaque captured meshes' index lists (e.g. skinned cars/peds in RT
+    // shadow mode) and builds into L1-cached CPU memory before a single
+    // sequential write to write-combined GPU memory `u.cpu`.
     const size_t region = stride ? prim_at + size_t(tris) * stride : tri_bytes;
-    const bool keep = (cut || hit) && key && key->attr_version && (!g.indices || key->index_version);
+    const bool keep = key && (!g.indices || key->index_version) && (!(cut || hit) || key->attr_version);
     CapPrims* kept = nullptr;
     if (keep)
       if (auto it = cap_prims_.find(*key); it != cap_prims_.end() && it->second.stride == stride &&
                                            it->second.bytes.size() == region)
         kept = &it->second;
-    auto* tri = reinterpret_cast<uint32_t*>(u.cpu);
     // (UVs that cannot be read, of a draw not alpha-cut: zeros, and no
     // albedo.)
     bool uvs = true;
@@ -1557,39 +1559,45 @@ class MetalRtScene final : public RtScene {
       uvs = kept->uvs;
       kept->last_frame = frame_;
       stats_.capture_prims_reused++;
-    } else {
+    } else if (cut || hit || keep) {
+      if (cap_scratch_.size() < region) cap_scratch_.resize(region);
+      uint8_t* dst = cap_scratch_.data();
+      auto* tri = reinterpret_cast<uint32_t*>(dst);
       RtTriangles(g, first, tri);
-    }
-    if ((cut || hit) && !kept)
-      for (uint32_t t = 0; t < tris; t++) {
-        RtCutPrim cp;
-        if (!RtCutTriangle(g, first, tri + size_t(t) * 3, &cp)) {
-          if (cut) {
-            SkipCapture(RtSkip::BadIndices);
-            return {};
+      if (cut || hit)
+        for (uint32_t t = 0; t < tris; t++) {
+          RtCutPrim cp;
+          if (!RtCutTriangle(g, first, tri + size_t(t) * 3, &cp)) {
+            if (cut) {
+              SkipCapture(RtSkip::BadIndices);
+              return {};
+            }
+            cp = RtCutPrim{};
+            cp.alpha = 0xFFFFFFu;
+            uvs = false;
           }
-          cp = RtCutPrim{};
-          cp.alpha = 0xFFFFFFu;
-          uvs = false;
+          if (hit) {
+            // (The normal and LOD constant made on the GPU with the positions.)
+            const float zero[3] = {};
+            RtHitPrim hp;
+            RtHitTriangle(cp, zero, zero, zero, &hp);
+            std::memcpy(dst + prim_at + size_t(t) * stride, &hp, sizeof hp);
+          } else {
+            std::memcpy(dst + prim_at + size_t(t) * stride, &cp, sizeof cp);
+          }
         }
-        if (hit) {
-          // (The normal and LOD constant made on the GPU with the positions.)
-          const float zero[3] = {};
-          RtHitPrim hp;
-          RtHitTriangle(cp, zero, zero, zero, &hp);
-          std::memcpy(u.cpu + prim_at + size_t(t) * stride, &hp, sizeof hp);
-        } else {
-          std::memcpy(u.cpu + prim_at + size_t(t) * stride, &cp, sizeof cp);
-        }
+      std::memcpy(u.cpu, dst, region);
+      if (keep && cap_prim_bytes_ + region <= kCapturePrimBytes) {
+        CapPrims& c = cap_prims_[*key];
+        cap_prim_bytes_ -= c.bytes.size();
+        c.bytes.assign(dst, dst + region);
+        c.stride = stride;
+        c.uvs = uvs;
+        c.last_frame = frame_;
+        cap_prim_bytes_ += region;
       }
-    if (keep && !kept && cap_prim_bytes_ + region <= kCapturePrimBytes) {
-      CapPrims& c = cap_prims_[*key];
-      cap_prim_bytes_ -= c.bytes.size();
-      c.bytes.assign(u.cpu, u.cpu + region);
-      c.stride = stride;
-      c.uvs = uvs;
-      c.last_frame = frame_;
-      cap_prim_bytes_ += region;
+    } else {
+      RtTriangles(g, first, reinterpret_cast<uint32_t*>(u.cpu));
     }
     FrameSlot& s = slots_[serial_ % kSlots];
     const auto [cb, v0] = CaptureSpace(s, count);
@@ -4044,6 +4052,7 @@ class MetalRtScene final : public RtScene {
   };
   static constexpr uint64_t kCapturePrimBytes = 64ull << 20;
   std::unordered_map<RtMeshKey, CapPrims, RtMeshKeyHash> cap_prims_;
+  std::vector<uint8_t> cap_scratch_;  // cached-RAM staging for AddCaptured (avoids WC readbacks)
   uint64_t cap_prim_bytes_ = 0;
   std::vector<std::unique_ptr<RtBlas>> retired_;
   std::vector<RtBlas*> lru_;  // Sweep and Trim's working list
