@@ -793,13 +793,24 @@ struct RtBuildBatch {
     id<MTLAccelerationStructure> as = nil;
     __unsafe_unretained id<MTLBuffer> scratch = nil;  // the frame slot's
     size_t scratch_off = 0;
+    __unsafe_unretained id<MTLBuffer> compact_buf = nil;  // shared uint32_t compacted-size output (static builds)
+    size_t compact_off = 0;
     RtBlas* blas = nullptr;
     // A refit of `as` in place (it holds a build of the same triangles,
     // made with MTLAccelerationStructureUsageRefit), its vertices and
     // primitive data from `desc`; else a build.
     bool refit = false;
   };
+  struct Compact {
+    id<MTLAccelerationStructure> src = nil;
+    id<MTLAccelerationStructure> dst = nil;
+    RtMeshKey key;
+    size_t key_hash = 0;
+    uint32_t mesh = 0;
+    uint32_t piece = 0;
+  };
   std::vector<Job> jobs;
+  std::vector<Compact> compacts;
 };
 
 // Captured draws handed to the encoding side: their positions converted to
@@ -1106,9 +1117,53 @@ class MetalRtScene final : public RtScene {
     serial_ = serial;
     ended_ = false;
     FrameSlot& s = slots_[serial % kSlots];
-    for (size_t i = 0; i < s.batches_used; i++) s.batches[i]->jobs.clear();
+    for (size_t i = 0; i < s.batches_used; i++) {
+      s.batches[i]->jobs.clear();
+      s.batches[i]->compacts.clear();
+    }
     s.batches_used = 0;
     s.frames_used = 0;
+    for (id<MTLAccelerationStructure> old : s.compact_retire) NotResident(old);
+    s.compact_retire.clear();
+    // Static BLAS builds from this slot's last frame (kSlots frames ago) are
+    // finished on the GPU: read back their compacted sizes and queue async
+    // GPU compaction for any that shrink meaningfully (>=15% and >4 KB).
+    if (compact_static_ && !s.pending_compacts.empty() && s.compact_sizes) {
+      const auto* sizes = static_cast<const uint32_t*>(s.compact_sizes.contents);
+      for (const FrameSlot::PendingCompact& pc : s.pending_compacts) {
+        auto it = cache_.find(KeyRef{&pc.key, pc.key_hash});
+        if (it == cache_.end()) continue;
+        RtBlas* b = it->second.get();
+        if (b->mesh != pc.mesh || b->retired) continue;
+        id<MTLAccelerationStructure> cur_as =
+            pc.piece == 0 ? b->as : (pc.piece - 1 < b->pieces.size() ? b->pieces[pc.piece - 1].as : nil);
+        if (!cur_as || cur_as != pc.src) continue;
+        const uint64_t old_bytes = cur_as.allocatedSize;
+        const uint32_t comp_sz = sizes[pc.slot];
+        if (!comp_sz || uint64_t(comp_sz) + 4096 >= old_bytes || uint64_t(comp_sz) * 100 > old_bytes * 85) continue;
+        id<MTLAccelerationStructure> dst = [dev_ newAccelerationStructureWithSize:comp_sz];
+        if (!dst) continue;
+        const uint64_t new_bytes = dst.allocatedSize;
+        if (new_bytes >= old_bytes) continue;
+        Resident(dst);
+        if (pc.piece == 0) {
+          b->as = dst;
+          b->id = dst.gpuResourceID;
+        } else {
+          b->pieces[pc.piece - 1].as = dst;
+          b->pieces[pc.piece - 1].id = dst.gpuResourceID;
+        }
+        b->bytes = b->bytes - old_bytes + new_bytes;
+        blas_bytes_ = blas_bytes_ - old_bytes + new_bytes;
+        s.compact_retire.push_back(cur_as);
+        if (!cur_batch_) {
+          if (s.batches_used == s.batches.size()) s.batches.push_back(std::make_unique<RtBuildBatch>());
+          cur_batch_ = s.batches[s.batches_used++].get();
+        }
+        cur_batch_->compacts.push_back({cur_as, dst, pc.key, pc.key_hash, pc.mesh, pc.piece});
+      }
+    }
+    s.pending_compacts.clear();
     // Scratch: the last (largest) buffer kept, unless far above what the
     // slot's last frame needed.
     if (s.scratch.size() > 1) s.scratch.erase(s.scratch.begin(), s.scratch.end() - 1);
@@ -1756,7 +1811,7 @@ class MetalRtScene final : public RtScene {
   }
 
   void EncodeBuilds(id<MTLCommandBuffer> cmd, const RtBuildBatch* b) const override {
-    EncodeJobs(cmd, b ? &b->jobs : nullptr, nullptr);
+    EncodeJobs(cmd, b ? &b->jobs : nullptr, nullptr, b ? &b->compacts : nullptr);
   }
 
   void EncodeFrame(id<MTLCommandBuffer> cmd, const RtFrame* frame) const override {
@@ -1766,7 +1821,8 @@ class MetalRtScene final : public RtScene {
     // TLAS: each encoder after the one before (the buffers and structures
     // are tracked).
     EncodeConversion(cmd, f->captures);
-    EncodeJobs(cmd, f->captures ? &f->captures->jobs : nullptr, f->builds ? &f->builds->jobs : nullptr);
+    EncodeJobs(cmd, f->captures ? &f->captures->jobs : nullptr, f->builds ? &f->builds->jobs : nullptr,
+               f->builds ? &f->builds->compacts : nullptr);
     if (!f->tlas) return;
     id<MTLAccelerationStructureCommandEncoder> e = TimedAccelerationStructure(cmd, "rt TLAS build");
     // The instances name their BLASes by resource ID: resident, and ordered
@@ -1959,26 +2015,24 @@ class MetalRtScene final : public RtScene {
     if (!e || !*e) return kScratchLanes;
     return uint32_t(std::min<unsigned long>(std::strtoul(e, nullptr, 10), kMaxScratchLanes));
   }
-  // A static mesh's BLAS: default usage. RECOMP_RT_BLAS_FAST_TRACE=1 (off
-  // by default, to measure): MTLAccelerationStructureUsagePreferFastIntersection
-  // (macOS 26, iOS 26: "prioritize intersection performance over
-  // acceleration structure build time"). They are built once (0.5-5 a
-  // frame, a few hundred triangles each) and every ray's triangle tests
-  // walk them. The frame's build budget counts builds and triangles, not
-  // GPU time: a slower build shows in 'rt BLAS builds', not as skips.
-  // Only BLASes built with it set have it: compare fresh launches.
+  // A static mesh's BLAS: on macOS 26 / iOS 26+, default to
+  // MTLAccelerationStructureUsagePreferFastIntersection because static meshes
+  // are built once and traced millions of times per second. Set
+  // RECOMP_RT_BLAS_FAST_TRACE=0 to opt out.
   static MTLAccelerationStructureUsage StaticUsageWanted() {
     const char* e = std::getenv("RECOMP_RT_BLAS_FAST_TRACE");
-    if (!e || *e != '1') return MTLAccelerationStructureUsageNone;
+    if (e && *e == '0') return MTLAccelerationStructureUsageNone;
 #if defined(__MAC_26_0)  // (an SDK that has the constant)
     if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, *)) {
-      std::fprintf(stderr, "gfx: ray tracing: static BLASes built for fast intersection (RECOMP_RT_BLAS_FAST_TRACE)\n");
+      std::fprintf(stderr, "gfx: ray tracing: static BLASes built for fast intersection\n");
       return MTLAccelerationStructureUsagePreferFastIntersection;
     }
 #endif
-    std::fprintf(stderr, "gfx: ray tracing: RECOMP_RT_BLAS_FAST_TRACE needs macOS 26 or iOS 26: static BLASes as "
-                         "before\n");
     return MTLAccelerationStructureUsageNone;
+  }
+  static bool CompactStaticWanted() {
+    const char* e = std::getenv("RECOMP_RT_BLAS_COMPACT");
+    return !(e && *e == '0');
   }
   // The TLAS: a fast build, as it is built anew for every snapshot and
   // frame end. RECOMP_RT_TLAS_QUALITY=1 (off by default, to measure):
@@ -2101,6 +2155,21 @@ class MetalRtScene final : public RtScene {
     };
     std::vector<CaptureBuf> cap;
     uint32_t cap_used = 0, cap_need = 0, cap_prev_need = 0;  // vertices: of cap.back(), this frame, its last one
+    // Async static BLAS compaction: compacted-size readback buffer (shared
+    // uint32_t per static piece built in this slot) and uncompacted BLASes
+    // retired when this slot wraps around kSlots frames later.
+    static constexpr uint32_t kMaxCompactSlots = 256;
+    struct PendingCompact {
+      RtMeshKey key;
+      size_t key_hash = 0;
+      uint32_t mesh = 0;
+      uint32_t piece = 0;
+      uint32_t slot = 0;
+      id<MTLAccelerationStructure> src = nil;
+    };
+    id<MTLBuffer> compact_sizes = nil;
+    std::vector<PendingCompact> pending_compacts;
+    std::vector<id<MTLAccelerationStructure>> compact_retire;
   };
   // A captured draw's BLAS with a key (RtBlas::keyed) no frame uses now,
   // kept for that key's next draws (warm_): its memory, the presented frame
@@ -3376,8 +3445,10 @@ class MetalRtScene final : public RtScene {
   // dealt over the slot's pool of buffers (kScratchLanes: two in one
   // buffer do not run at once).
   void EncodeJobs(id<MTLCommandBuffer> cmd, const std::vector<RtBuildBatch::Job>* a,
-                  const std::vector<RtBuildBatch::Job>* b) const {
-    if ((!a || a->empty()) && (!b || b->empty())) return;
+                  const std::vector<RtBuildBatch::Job>* b,
+                  const std::vector<RtBuildBatch::Compact>* compacts = nullptr) const {
+    const bool has_compacts = compacts && !compacts->empty();
+    if ((!a || a->empty()) && (!b || b->empty()) && !has_compacts) return;
     id<MTLAccelerationStructureCommandEncoder> e = TimedAccelerationStructure(cmd, "rt BLAS builds");
     for (const auto* jobs : {a, b})
       if (jobs)
@@ -3403,7 +3474,13 @@ class MetalRtScene final : public RtScene {
             continue;
           }
           [e buildAccelerationStructure:j.as descriptor:j.desc scratchBuffer:j.scratch scratchBufferOffset:j.scratch_off];
+          if (j.compact_buf)
+            [e writeCompactedAccelerationStructureSize:j.as toBuffer:j.compact_buf offset:j.compact_off];
         }
+    if (has_compacts) {
+      for (const RtBuildBatch::Compact& c : *compacts)
+        [e copyAndCompactAccelerationStructure:c.src toAccelerationStructure:c.dst];
+    }
     [e endEncoding];
   }
 
@@ -3509,6 +3586,25 @@ class MetalRtScene final : public RtScene {
 
   // BLASes whose builds were never encoded: gone, with their instances.
   void DropUnbuilt(const RtBuildBatch& batch) {
+    for (const RtBuildBatch::Compact& c : batch.compacts) {
+      auto it = cache_.find(KeyRef{&c.key, c.key_hash});
+      if (it == cache_.end()) continue;
+      RtBlas* b = it->second.get();
+      if (b->mesh != c.mesh || b->retired) continue;
+      const uint64_t dst_bytes = c.dst.allocatedSize, src_bytes = c.src.allocatedSize;
+      if (c.piece == 0 && b->as == c.dst) {
+        b->as = c.src;
+        b->id = c.src.gpuResourceID;
+        b->bytes = b->bytes - dst_bytes + src_bytes;
+        blas_bytes_ = blas_bytes_ - dst_bytes + src_bytes;
+      } else if (c.piece > 0 && c.piece - 1 < b->pieces.size() && b->pieces[c.piece - 1].as == c.dst) {
+        b->pieces[c.piece - 1].as = c.src;
+        b->pieces[c.piece - 1].id = c.src.gpuResourceID;
+        b->bytes = b->bytes - dst_bytes + src_bytes;
+        blas_bytes_ = blas_bytes_ - dst_bytes + src_bytes;
+      }
+      NotResident(c.dst);
+    }
     for (const RtBuildBatch::Job& j : batch.jobs) j.blas->mark = UINT64_MAX;
     std::erase_if(pending_, [](const Pending& p) { return p.blas->mark == UINT64_MAX; });
     for (Camera& c : cams_) c.count = 0;
@@ -3852,8 +3948,22 @@ class MetalRtScene final : public RtScene {
     pl.current = b;
     blas_bytes_ += b->bytes;
     if (!b->pieces.empty()) stats_.pieced++, stats_.pieces += 1 + b->pieces.size();
-    for (RtBuildBatch::Job& j : jobs) {
+    for (size_t k = 0; k < jobs.size(); k++) {
+      RtBuildBatch::Job& j = jobs[k];
       j.blas = b;
+      if (compact_static_ && j.as.allocatedSize >= 16384 &&
+          s.pending_compacts.size() < FrameSlot::kMaxCompactSlots) {
+        if (!s.compact_sizes) {
+          s.compact_sizes = [dev_ newBufferWithLength:FrameSlot::kMaxCompactSlots * sizeof(uint32_t)
+                                              options:MTLResourceStorageModeShared];
+        }
+        if (s.compact_sizes) {
+          const uint32_t cslot = uint32_t(s.pending_compacts.size());
+          j.compact_buf = s.compact_sizes;
+          j.compact_off = size_t(cslot) * sizeof(uint32_t);
+          s.pending_compacts.push_back({key, key_hash, b->mesh, uint32_t(k), cslot, j.as});
+        }
+      }
       cur_batch_->jobs.push_back(std::move(j));
     }
     frame_builds_++;
@@ -3871,6 +3981,7 @@ class MetalRtScene final : public RtScene {
   const uint32_t scratch_lanes_ = ScratchLanesWanted();
   const MTLAccelerationStructureUsage static_usage_ = StaticUsageWanted();
   const MTLAccelerationStructureUsage tlas_usage_ = TlasUsageWanted();
+  const bool compact_static_ = CompactStaticWanted();
   RtAlloc alloc_ = nullptr;
   void* alloc_ctx_ = nullptr;
   uint64_t serial_ = 0;

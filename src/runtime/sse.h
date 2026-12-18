@@ -151,6 +151,35 @@ inline bool ArithLane(Op op, typename Bits<D>::U a, typename Bits<D>::U b,
 // usual, as the checked path does.
 template <bool D>
 inline void HostArith(Op op, int lanes, Xmm& d, const Xmm& s) {
+  if constexpr (!D) {
+    if (lanes == 4) {
+      using V = float __attribute__((vector_size(16)));
+      const V a = std::bit_cast<V>(d.b), b = std::bit_cast<V>(s.b);
+      V r;
+      switch (op) {
+        case kAdd: r = a + b; break;
+        case kSub: r = a - b; break;
+        case kMul: r = a * b; break;
+        default: r = a / b; break;
+      }
+      d.b = std::bit_cast<Xmm::Bytes>(r);
+      return;
+    }
+  } else {
+    if (lanes == 2) {
+      using V = double __attribute__((vector_size(16)));
+      const V a = std::bit_cast<V>(d.b), b = std::bit_cast<V>(s.b);
+      V r;
+      switch (op) {
+        case kAdd: r = a + b; break;
+        case kSub: r = a - b; break;
+        case kMul: r = a * b; break;
+        default: r = a / b; break;
+      }
+      d.b = std::bit_cast<Xmm::Bytes>(r);
+      return;
+    }
+  }
   using F = typename Bits<D>::F;
   Xmm r = d;
   for (int i = 0; i < lanes; i++) {
@@ -170,6 +199,45 @@ inline void HostArith(Op op, int lanes, Xmm& d, const Xmm& s) {
 // RECOMP_SSE_HOST: CMPPS/PD/SS/SD by the host's compares (pred < 8).
 template <bool D>
 inline void HostCmp(int lanes, Xmm& d, const Xmm& s, uint8_t pred) {
+  if constexpr (!D) {
+    if (lanes == 4) {
+      using V = float __attribute__((vector_size(16)));
+      using M = int32_t __attribute__((vector_size(16)));
+      const V a = std::bit_cast<V>(d.b), b = std::bit_cast<V>(s.b);
+      M m;
+      switch (pred) {
+        case 0: m = (a == b); break;
+        case 1: m = (a < b); break;
+        case 2: m = (a <= b); break;
+        case 3: m = ~((a <= b) | (a > b)); break;
+        case 4: m = ~(a == b); break;
+        case 5: m = ~(a < b); break;
+        case 6: m = ~(a <= b); break;
+        default: m = ((a <= b) | (a > b)); break;
+      }
+      d.b = std::bit_cast<Xmm::Bytes>(m);
+      return;
+    }
+  } else {
+    if (lanes == 2) {
+      using V = double __attribute__((vector_size(16)));
+      using M = int64_t __attribute__((vector_size(16)));
+      const V a = std::bit_cast<V>(d.b), b = std::bit_cast<V>(s.b);
+      M m;
+      switch (pred) {
+        case 0: m = (a == b); break;
+        case 1: m = (a < b); break;
+        case 2: m = (a <= b); break;
+        case 3: m = ~((a <= b) | (a > b)); break;
+        case 4: m = ~(a == b); break;
+        case 5: m = ~(a < b); break;
+        case 6: m = ~(a <= b); break;
+        default: m = ((a <= b) | (a > b)); break;
+      }
+      d.b = std::bit_cast<Xmm::Bytes>(m);
+      return;
+    }
+  }
   using U = typename Bits<D>::U;
   using F = typename Bits<D>::F;
   Xmm r = d;
@@ -194,6 +262,27 @@ inline void HostCmp(int lanes, Xmm& d, const Xmm& s, uint8_t pred) {
 // RECOMP_SSE_HOST: MINxx/MAXxx, d op s ? d : s on the lanes' bits.
 template <bool D>
 inline void HostMinMax(bool max, int lanes, Xmm& d, const Xmm& s) {
+  if constexpr (!D) {
+    if (lanes == 4) {
+      using V = float __attribute__((vector_size(16)));
+      using M = int32_t __attribute__((vector_size(16)));
+      const V a = std::bit_cast<V>(d.b), b = std::bit_cast<V>(s.b);
+      const M pick = max ? (a > b) : (a < b);
+      const M ia = std::bit_cast<M>(d.b), ib = std::bit_cast<M>(s.b);
+      d.b = std::bit_cast<Xmm::Bytes>((ia & pick) | (ib & ~pick));
+      return;
+    }
+  } else {
+    if (lanes == 2) {
+      using V = double __attribute__((vector_size(16)));
+      using M = int64_t __attribute__((vector_size(16)));
+      const V a = std::bit_cast<V>(d.b), b = std::bit_cast<V>(s.b);
+      const M pick = max ? (a > b) : (a < b);
+      const M ia = std::bit_cast<M>(d.b), ib = std::bit_cast<M>(s.b);
+      d.b = std::bit_cast<Xmm::Bytes>((ia & pick) | (ib & ~pick));
+      return;
+    }
+  }
   using U = typename Bits<D>::U;
   using F = typename Bits<D>::F;
   Xmm r = d;
@@ -211,6 +300,22 @@ inline void HostMinMax(bool max, int lanes, Xmm& d, const Xmm& s) {
 // (IE).
 template <bool D>
 inline bool HostCvtToDq(bool truncate, Xmm& d, const Xmm& s) {
+#if defined(__clang__)
+  if constexpr (!D) {
+    using Vf = float __attribute__((vector_size(16)));
+    using Vi = int32_t __attribute__((vector_size(16)));
+    Vf x = std::bit_cast<Vf>(s.b);
+    if (!truncate) x = __builtin_elementwise_roundeven(x);
+    const Vi ok = (x >= -2147483648.0f) & (x < 2147483648.0f);
+    const Vf safe = ok ? x : Vf{0.0f, 0.0f, 0.0f, 0.0f};
+    const Vi cvt = __builtin_convertvector(safe, Vi);
+    const Vi indef = {INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN};
+    const Vi out = (cvt & ok) | (indef & ~ok);
+    d.b = std::bit_cast<Xmm::Bytes>(out);
+    const Vi bad = ~ok;
+    return (bad[0] | bad[1] | bad[2] | bad[3]) != 0;
+  }
+#endif
   using F = typename Bits<D>::F;
   constexpr int kLanes = D ? 2 : 4;
   Xmm r{};
@@ -339,6 +444,18 @@ inline bool Arith(Op op, int lanes, Xmm& d, const Xmm& s) {
   // The host's square root is correctly rounded too: the same bits but for
   // the NaN of a negative operand (see HostArith).
   if (usual) [[likely]] {
+#if defined(__clang__)
+    if (!dbl && lanes == 4) {
+      using V = float __attribute__((vector_size(16)));
+      d.b = std::bit_cast<Xmm::Bytes>(__builtin_elementwise_sqrt(std::bit_cast<V>(s.b)));
+      return;
+    }
+    if (dbl && lanes == 2) {
+      using V = double __attribute__((vector_size(16)));
+      d.b = std::bit_cast<Xmm::Bytes>(__builtin_elementwise_sqrt(std::bit_cast<V>(s.b)));
+      return;
+    }
+#endif
     Xmm r = d;
     for (int i = 0; i < lanes; i++) {
       if (dbl)
@@ -506,10 +623,17 @@ inline void RsqrtSs(Xmm& d, const Xmm& s) {
   // Exact, MXCSR included: rounded to nearest even on both, and PE (the
   // only flag it can raise) is set already.
   if (usual) [[likely]] {
+#if defined(__clang__)
+    using Vi = int32_t __attribute__((vector_size(16)));
+    using Vf = float __attribute__((vector_size(16)));
+    d.b = std::bit_cast<Xmm::Bytes>(__builtin_convertvector(std::bit_cast<Vi>(s.b), Vf));
+    return;
+#else
     Xmm r;
     for (int i = 0; i < 4; i++) SetLane<float>(r, i, float(Lane<int32_t>(s, i)));
     d = r;
     return;
+#endif
   }
 #endif
   d = Cvtdq2psModel(c, s, va);
@@ -548,42 +672,41 @@ inline void Xor(Xmm& d, const Xmm& s) {
 // PCMPEQB/W/D: lanes of type T equal -> all ones.
 template <typename T>
 inline void CmpEq(Xmm& d, const Xmm& s) {
-  for (int i = 0; i < int(16 / sizeof(T)); i++)
-    SetLane<T>(d, i, Lane<T>(d, i) == Lane<T>(s, i) ? T(~T(0)) : T(0));
+  using Vec = T __attribute__((vector_size(16)));
+  d.b = std::bit_cast<Xmm::Bytes>(std::bit_cast<Vec>(d.b) == std::bit_cast<Vec>(s.b));
 }
 // PADDB/W/D/Q (wrapping).
 template <typename T>
 inline void Add(Xmm& d, const Xmm& s) {
-  for (int i = 0; i < int(16 / sizeof(T)); i++)
-    SetLane<T>(d, i, T(Lane<T>(d, i) + Lane<T>(s, i)));
+  using U = std::make_unsigned_t<T>;
+  using Vec = U __attribute__((vector_size(16)));
+  d.b = std::bit_cast<Xmm::Bytes>(std::bit_cast<Vec>(d.b) + std::bit_cast<Vec>(s.b));
 }
 // PSUBB/W/D/Q (wrapping).
 template <typename T>
 inline void Sub(Xmm& d, const Xmm& s) {
-  for (int i = 0; i < int(16 / sizeof(T)); i++)
-    SetLane<T>(d, i, T(Lane<T>(d, i) - Lane<T>(s, i)));
+  using U = std::make_unsigned_t<T>;
+  using Vec = U __attribute__((vector_size(16)));
+  d.b = std::bit_cast<Xmm::Bytes>(std::bit_cast<Vec>(d.b) - std::bit_cast<Vec>(s.b));
 }
 // PCMPGTB/W/D (signed lanes of type T).
 template <typename T>
 inline void CmpGt(Xmm& d, const Xmm& s) {
-  using U = std::make_unsigned_t<T>;
-  for (int i = 0; i < int(16 / sizeof(T)); i++)
-    SetLane<U>(d, i, Lane<T>(d, i) > Lane<T>(s, i) ? U(~U(0)) : U(0));
+  using Vec = T __attribute__((vector_size(16)));
+  d.b = std::bit_cast<Xmm::Bytes>(std::bit_cast<Vec>(d.b) > std::bit_cast<Vec>(s.b));
 }
 // PMAXUB/UW/UD, PMAXSB/SW/SD, PMINxx: lane-wise, by T's order.
 template <typename T>
 inline void Max(Xmm& d, const Xmm& s) {
-  for (int i = 0; i < int(16 / sizeof(T)); i++) {
-    T a = Lane<T>(d, i), b = Lane<T>(s, i);
-    SetLane<T>(d, i, a > b ? a : b);
-  }
+  using Vec = T __attribute__((vector_size(16)));
+  const Vec a = std::bit_cast<Vec>(d.b), b = std::bit_cast<Vec>(s.b);
+  d.b = std::bit_cast<Xmm::Bytes>(a > b ? a : b);
 }
 template <typename T>
 inline void Min(Xmm& d, const Xmm& s) {
-  for (int i = 0; i < int(16 / sizeof(T)); i++) {
-    T a = Lane<T>(d, i), b = Lane<T>(s, i);
-    SetLane<T>(d, i, a < b ? a : b);
-  }
+  using Vec = T __attribute__((vector_size(16)));
+  const Vec a = std::bit_cast<Vec>(d.b), b = std::bit_cast<Vec>(s.b);
+  d.b = std::bit_cast<Xmm::Bytes>(a < b ? a : b);
 }
 // PABSB/W/D (SSSE3): the minimum value stays itself (as unsigned, its
 // absolute value).
