@@ -381,17 +381,89 @@ fragment MotionOut motion_fs(TriOut in [[stage_in]], depth2d<float> depth [[text
 }
 
 // Camera motion + reactive mask for MetalFX Temporal Scaler in a single pass:
-// flags pixels whose reprojected previous-frame colour diverges outside this
-// frame's 3x3 local neighbourhood (moving cars, pedestrians, wheels, rain,
-// smoke, flashing sirens, dynamic reflections) plus bright emissive/headlight
-// spikes and foreground silhouette depth edges, so MetalFX rejects ghost
-// history on dynamic content while keeping crisp multi-frame AA on static world.
+// flags pixels whose reprojected depth mismatches the previous frame's depth
+// (moving cars, Niko, pedestrians, disocclusions — even dark-on-dark) or whose
+// reprojected previous-frame colour diverges outside this frame's 3x3 local
+// neighbourhood (spinning wheels, shadows, rain, smoke, flashing sirens,
+// dynamic reflections) so MetalFX rejects ghost history on dynamic content
+// while keeping crisp multi-frame AA on the static world.
 struct MotionReactiveParams {
   float4x4 m;
   float2 inv_size;
   uint has_prev;
-  uint pad;
+  uint reversed;
 };
+static float depth_disocc_at(depth2d<float> depth, depth2d<float> prev_depth,
+                             constant MotionReactiveParams& mp, int2 px, int2 sz) {
+  const uint2 upx = uint2(clamp(px, int2(0), sz - 1));
+  const float d = depth.read(upx);
+  const float2 uv = (float2(upx) + 0.5) * mp.inv_size;
+  const float4 prev_h = mp.m * float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
+  if (prev_h.w <= 1e-6) return 1.0;
+  const float2 p = prev_h.xy / prev_h.w;
+  const float2 prev_uv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+  if (any(prev_uv < 0.0) || any(prev_uv > 1.0)) return 1.0;
+  float exp_d = prev_h.z / prev_h.w;
+  if (mp.reversed != 0u) exp_d = 1.0 - exp_d;
+  const int2 ppx = clamp(int2(prev_uv * float2(sz)), int2(0), sz - 1);
+  float pd_lo = 1.0, pd_hi = 0.0;
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      const float pd = prev_depth.read(uint2(clamp(ppx + int2(dx, dy), int2(0), sz - 1)));
+      pd_lo = min(pd_lo, pd);
+      pd_hi = max(pd_hi, pd);
+    }
+  }
+  if (mp.reversed != 0u && exp_d < 1e-5 && pd_hi < 1e-5) return 0.0;  // sky
+  const float d_err = max(max(pd_lo - exp_d, exp_d - pd_hi), 0.0);
+  const float denom = (mp.reversed != 0u) ? max(max(exp_d, pd_hi), 1e-4)
+                                          : max(1.0 - min(exp_d, pd_lo), 1e-4);
+  return smoothstep(0.035, 0.11, d_err / denom);
+}
+static half compute_reactive(depth2d<float> depth, texture2d<half> cur_col,
+                             texture2d<half> prev_col, depth2d<float> prev_depth,
+                             constant MotionReactiveParams& mp, uint2 px, float2 prev_uv, int2 sz) {
+  if (mp.has_prev == 0u) return 0.0h;
+  if (any(prev_uv < 0.0) || any(prev_uv > 1.0)) return 1.0h;
+  // Depth disocclusion / moving-object check (with 4-neighbor 1-px border dilation
+  // so MetalFX's bilinear history taps never leak moving silhouettes onto asphalt).
+  const int2 ipx = int2(px);
+  float d_react = depth_disocc_at(depth, prev_depth, mp, ipx, sz);
+  if (d_react < 0.99) d_react = max(d_react, depth_disocc_at(depth, prev_depth, mp, ipx + int2(1, 0), sz));
+  if (d_react < 0.99) d_react = max(d_react, depth_disocc_at(depth, prev_depth, mp, ipx + int2(-1, 0), sz));
+  if (d_react < 0.99) d_react = max(d_react, depth_disocc_at(depth, prev_depth, mp, ipx + int2(0, 1), sz));
+  if (d_react < 0.99) d_react = max(d_react, depth_disocc_at(depth, prev_depth, mp, ipx + int2(0, -1), sz));
+  if (d_react >= 0.99) return 1.0h;
+
+  constexpr sampler lin(filter::linear, address::clamp_to_edge);
+  const half3 c0 = cur_col.read(px).rgb;
+  half3 lo = c0, hi = c0;
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      if (dx == 0 && dy == 0) continue;
+      const uint2 q = uint2(clamp(ipx + int2(dx, dy), int2(0), sz - 1));
+      const half3 nb = cur_col.read(q).rgb;
+      lo = min(lo, nb);
+      hi = max(hi, nb);
+    }
+  }
+  const half3 pr = prev_col.sample(lin, prev_uv).rgb;
+  // Tight margin for subpixel Halton jitter so static edges stay crisp while
+  // moving textures, shadows, wheels and foliage reject ghost history cleanly.
+  const half3 margin = half3(0.025h);
+  const half3 clamped = clamp(pr, lo - margin, hi + margin);
+  const half3 diff = abs(pr - clamped);
+  const float luma_diff = dot(float3(diff), float3(0.299, 0.587, 0.114));
+  const float max_diff = float(max(diff.r, max(diff.g, diff.b)));
+  float react = smoothstep(0.025, 0.14, max(luma_diff, max_diff * 0.85));
+  // Boost very bright shifting emissives (headlights, police strobes, sparks, neon).
+  const float cur_peak = float(max(c0.r, max(c0.g, c0.b)));
+  const float prev_peak = float(max(pr.r, max(pr.g, pr.b)));
+  if (max(cur_peak, prev_peak) > 0.90) {
+    react = max(react, smoothstep(0.06, 0.24, abs(cur_peak - prev_peak)));
+  }
+  return half(saturate(max(react, d_react)));
+}
 struct MotionReactiveOut {
   float2 mv [[color(0)]];
   half reactive [[color(1)]];
@@ -401,6 +473,7 @@ fragment MotionReactiveOut motion_reactive_fs(TriOut in [[stage_in]],
                                               depth2d<float> depth [[texture(0)]],
                                               texture2d<half> cur_col [[texture(1)]],
                                               texture2d<half> prev_col [[texture(2)]],
+                                              depth2d<float> prev_depth [[texture(3)]],
                                               constant MotionReactiveParams& mp [[buffer(0)]]) {
   const uint2 px = uint2(in.pos.xy);
   const int2 sz = int2(cur_col.get_width(), cur_col.get_height());
@@ -411,37 +484,7 @@ fragment MotionReactiveOut motion_reactive_fs(TriOut in [[stage_in]],
   MotionReactiveOut o;
   o.mv = prev_uv - in.uv;
   o.d = d;
-  if (mp.has_prev == 0u || any(prev_uv < 0.0) || any(prev_uv > 1.0)) {
-    o.reactive = 0.0h;
-    return o;
-  }
-  constexpr sampler lin(filter::linear, address::clamp_to_edge);
-  const half3 c0 = cur_col.read(px).rgb;
-  half3 lo = c0, hi = c0;
-  for (int dy = -1; dy <= 1; dy++) {
-    for (int dx = -1; dx <= 1; dx++) {
-      if (dx == 0 && dy == 0) continue;
-      const uint2 q = uint2(clamp(int2(px) + int2(dx, dy), int2(0), sz - 1));
-      const half3 nb = cur_col.read(q).rgb;
-      lo = min(lo, nb);
-      hi = max(hi, nb);
-    }
-  }
-  const half3 pr = prev_col.sample(lin, prev_uv).rgb;
-  // Margin for subpixel Halton jitter so static edges stay crisp (reactive ~0).
-  const half3 margin = half3(0.055h);
-  const half3 clamped = clamp(pr, lo - margin, hi + margin);
-  const half3 diff = abs(pr - clamped);
-  const float luma_diff = dot(float3(diff), float3(0.299, 0.587, 0.114));
-  const float max_diff = float(max(diff.r, max(diff.g, diff.b)));
-  float react = smoothstep(0.04, 0.22, max(luma_diff, max_diff * 0.85));
-  // Boost very bright shifting emissives (headlights, police strobes, sparks, neon).
-  const float cur_peak = float(max(c0.r, max(c0.g, c0.b)));
-  const float prev_peak = float(max(pr.r, max(pr.g, pr.b)));
-  if (max(cur_peak, prev_peak) > 0.90) {
-    react = max(react, smoothstep(0.08, 0.28, abs(cur_peak - prev_peak)));
-  }
-  o.reactive = half(saturate(react));
+  o.reactive = compute_reactive(depth, cur_col, prev_col, prev_depth, mp, px, prev_uv, sz);
   return o;
 }
 
@@ -455,6 +498,7 @@ fragment DepthReactiveOut depth_reactive_fs(TriOut in [[stage_in]],
                                             depth2d<float> depth [[texture(0)]],
                                             texture2d<half> cur_col [[texture(1)]],
                                             texture2d<half> prev_col [[texture(2)]],
+                                            depth2d<float> prev_depth [[texture(3)]],
                                             constant MotionReactiveParams& mp [[buffer(0)]]) {
   const uint2 px = uint2(in.pos.xy);
   const int2 sz = int2(cur_col.get_width(), cur_col.get_height());
@@ -464,35 +508,7 @@ fragment DepthReactiveOut depth_reactive_fs(TriOut in [[stage_in]],
   const float2 prev_uv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
   DepthReactiveOut o;
   o.d = d;
-  if (mp.has_prev == 0u || any(prev_uv < 0.0) || any(prev_uv > 1.0)) {
-    o.reactive = 0.0h;
-    return o;
-  }
-  constexpr sampler lin(filter::linear, address::clamp_to_edge);
-  const half3 c0 = cur_col.read(px).rgb;
-  half3 lo = c0, hi = c0;
-  for (int dy = -1; dy <= 1; dy++) {
-    for (int dx = -1; dx <= 1; dx++) {
-      if (dx == 0 && dy == 0) continue;
-      const uint2 q = uint2(clamp(int2(px) + int2(dx, dy), int2(0), sz - 1));
-      const half3 nb = cur_col.read(q).rgb;
-      lo = min(lo, nb);
-      hi = max(hi, nb);
-    }
-  }
-  const half3 pr = prev_col.sample(lin, prev_uv).rgb;
-  const half3 margin = half3(0.055h);
-  const half3 clamped = clamp(pr, lo - margin, hi + margin);
-  const half3 diff = abs(pr - clamped);
-  const float luma_diff = dot(float3(diff), float3(0.299, 0.587, 0.114));
-  const float max_diff = float(max(diff.r, max(diff.g, diff.b)));
-  float react = smoothstep(0.04, 0.22, max(luma_diff, max_diff * 0.85));
-  const float cur_peak = float(max(c0.r, max(c0.g, c0.b)));
-  const float prev_peak = float(max(pr.r, max(pr.g, pr.b)));
-  if (max(cur_peak, prev_peak) > 0.90) {
-    react = max(react, smoothstep(0.08, 0.28, abs(cur_peak - prev_peak)));
-  }
-  o.reactive = half(saturate(react));
+  o.reactive = compute_reactive(depth, cur_col, prev_col, prev_depth, mp, px, prev_uv, sz);
   return o;
 }
 
@@ -5848,13 +5864,14 @@ class MetalDevice final : public Device {
       sc.motionVectorScaleX = float(out_res_mv ? NSUInteger(bb_w_) : iw);
       sc.motionVectorScaleY = float(out_res_mv ? NSUInteger(bb_h_) : ih);
       sc.depthReversed = NO;
-      for (id o : {(id)scaler_, (id)motion_tex_, (id)fx_depth_, (id)fx_out_, (id)fx_reactive_, (id)fx_prev_low_})
+      for (id o : {(id)scaler_, (id)motion_tex_, (id)fx_depth_, (id)fx_prev_depth_, (id)fx_out_, (id)fx_reactive_, (id)fx_prev_low_})
         if (o) Keep(o);
       scaler_ = sc;
       fx_output_res_mv_ = out_res_mv;
       fx_out_ = nil;
       fx_reactive_ = nil;
       fx_prev_low_ = nil;
+      fx_prev_depth_ = nil;
       fx_have_prev_low_ = false;
       auto tex = [&](MTLPixelFormat pf, NSUInteger w, NSUInteger h, MTLTextureUsage usage) {
         MTLTextureDescriptor* td =
@@ -5885,7 +5902,9 @@ class MetalDevice final : public Device {
         fx_reactive_ = tex(MTLPixelFormatR8Unorm, iw, ih,
                            MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | reactive_usage);
         fx_prev_low_ = tex(MTLPixelFormatBGRA8Unorm, iw, ih,
-                           MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+                           MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | sc.colorTextureUsage);
+        fx_prev_depth_ = tex(MTLPixelFormatDepth32Float, iw, ih,
+                             MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | sc.depthTextureUsage);
       }
       // Sharpened, MetalFX writes fx_out_ and RCAS reads it into the back
       // buffer.
@@ -6208,6 +6227,7 @@ void main() {
                                        back = backbuffer_;
     const int bw = bb_w_, bh = bb_h_;
     const int lw = int(low.width), lh = int(low.height);
+    bool swap_fx_depth = false;
     if (upscaler_ == Upscaler::Smaa) {
       SmaaEncode(low, back);
     } else if (upscaler_ == Upscaler::Taa && scene_depth_ && HaveCamera() && EnsureTaa()) {
@@ -6281,7 +6301,7 @@ void main() {
       const bool reversed = ReversedDepth(scene_depth_.pixelFormat);
       const bool reset = CameraMotion(mm.v, reversed);
       __unsafe_unretained id<MTLTexture> depth = scene_depth_, motion = motion_tex_, fxd = fx_depth_,
-                                         react = fx_reactive_, prev_low = fx_prev_low_,
+                                         prev_fxd = fx_prev_depth_, react = fx_reactive_, prev_low = fx_prev_low_,
                                          out = fx_out_ ? fx_out_ : back;
       const bool out_res_mv = fx_output_res_mv_;
       __unsafe_unretained id<MTLRenderPipelineState> mp =
@@ -6290,11 +6310,11 @@ void main() {
       __unsafe_unretained id<MTLComputePipelineState> mhi = motion_hi_pipe_;
       __unsafe_unretained id<MTLDepthStencilState> ds = depth_copy_ds_;
       __unsafe_unretained id<MTLFXTemporalScaler> sc = scaler_;
-      const bool has_prev = fx_have_prev_low_ && !reset;
+      const bool has_prev = fx_have_prev_low_ && !reset && prev_fxd != nil;
       const bool can_rotate = !FullSizeScene() && low_color_full_overwrite_ && low_color_ && prev_low &&
                               low_color_.width == prev_low.width && low_color_.height == prev_low.height &&
                               low_color_.pixelFormat == prev_low.pixelFormat;
-      fx_have_prev_low_ = react != nil && prev_low != nil;
+      fx_have_prev_low_ = react != nil && prev_low != nil && prev_fxd != nil;
       const float jx = jitter_[0] * jitter_sign_[0], jy = jitter_[1] * jitter_sign_[1];
       const float mvs = mv_sign_;
       const float con = RcasActive(sharpness_) ? RcasConstant(sharpness_) : 0.0f;
@@ -6319,15 +6339,16 @@ void main() {
               float m[16];
               float inv_size[2];
               uint32_t has_prev;
-              uint32_t pad;
+              uint32_t reversed;
             } mrp;
             std::memcpy(mrp.m, mm.v, sizeof mrp.m);
             mrp.inv_size[0] = 1.0f / float(std::max(lw, 1));
             mrp.inv_size[1] = 1.0f / float(std::max(lh, 1));
             mrp.has_prev = has_prev ? 1u : 0u;
-            mrp.pad = 0;
+            mrp.reversed = reversed ? 1u : 0u;
             [e setFragmentTexture:low atIndex:1];
             [e setFragmentTexture:prev_low atIndex:2];
+            [e setFragmentTexture:(prev_fxd ? prev_fxd : depth) atIndex:3];
             [e setFragmentBytes:&mrp length:sizeof mrp atIndex:0];
           }
           [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -6377,15 +6398,16 @@ void main() {
               float m[16];
               float inv_size[2];
               uint32_t has_prev;
-              uint32_t pad;
+              uint32_t reversed;
             } mrp;
             std::memcpy(mrp.m, mm.v, sizeof mrp.m);
             mrp.inv_size[0] = 1.0f / float(std::max(lw, 1));
             mrp.inv_size[1] = 1.0f / float(std::max(lh, 1));
             mrp.has_prev = has_prev ? 1u : 0u;
-            mrp.pad = 0;
+            mrp.reversed = reversed ? 1u : 0u;
             [e setFragmentTexture:low atIndex:1];
             [e setFragmentTexture:prev_low atIndex:2];
+            [e setFragmentTexture:(prev_fxd ? prev_fxd : depth) atIndex:3];
             [e setFragmentBytes:&mrp length:sizeof mrp atIndex:0];
           } else {
             [e setFragmentBytes:mm.v length:sizeof mm.v atIndex:0];
@@ -6420,6 +6442,7 @@ void main() {
         [bl endEncoding];
       });
       if (can_rotate) std::swap(low_color_, fx_prev_low_);
+      if (fx_depth_ && fx_prev_depth_) swap_fx_depth = true;
     } else if (upscaler_ == Upscaler::MetalFXSpatial && EnsureSpatial()) {
       // SMAA at the internal resolution, then the spatial upscale.
       SmaaEncode(low, spatial_in_);
@@ -6568,6 +6591,7 @@ void main() {
         fg_enc_ready_ = true;
       });
     }
+    if (swap_fx_depth && fx_depth_ && fx_prev_depth_) std::swap(fx_depth_, fx_prev_depth_);
     if (hdr_.on) {
       hdr_snap_ = true;
       Rec([=, this] { HdrSnapshot(back); });
@@ -6975,7 +6999,7 @@ void main() {
       [e setFragmentBytes:mm.v length:sizeof mm.v atIndex:0];
       [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
       [e endEncoding];
-      dn->EncodeMasks(cmd_, set, depth, hit, counts, 0, !f.reset);
+      dn->EncodeMasks(cmd_, set, depth, hit, counts, 0, !f.reset, mm.v, reversed);
       RtDenoiser::EncodeDenoise(cmd_, set, color, out, f);
       TimedMarkerAfter(cmd_, "metalfx denoise", out, gp_scratch_);
     });
@@ -10656,7 +10680,7 @@ void main() {
   id<MTLTexture> spatial_in_ = nil, spatial_out_ = nil;  // its input (SMAA's output); its output if not the back buffer
   bool spatial_failed_ = false;
   bool scaler_failed_ = false, fx_reset_ = true;
-  id<MTLTexture> motion_tex_ = nil, fx_depth_ = nil, fx_out_ = nil;
+  id<MTLTexture> motion_tex_ = nil, fx_depth_ = nil, fx_prev_depth_ = nil, fx_out_ = nil;
   id<MTLTexture> fx_reactive_ = nil, fx_prev_low_ = nil;
   bool fx_have_prev_low_ = false, fx_output_res_mv_ = false;
   id<MTLRenderPipelineState> motion_pipe_ = nil, motion_reactive_pipe_ = nil, depth_reactive_pipe_ = nil;
