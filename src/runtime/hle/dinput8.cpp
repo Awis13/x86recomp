@@ -781,6 +781,7 @@ HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::Poll", DID8_Poll, 1) {
 
 // (cbData, lpvData)
 HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::GetDeviceState", DID8_GetDeviceState, 3) {
+  PumpHostEventsIfStale();
   InputDevice* d = Dev(c);
   uint32_t size = Arg(c, 1), out = Arg(c, 2);
   if (!d->acquired) return DIERR_NOTACQUIRED;
@@ -810,6 +811,7 @@ HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::GetDeviceState", DID8_GetDeviceS
 // (cbObjectData, rgdod, pdwInOut, dwFlags): the oldest buffered events;
 // a null rgdod flushes them.
 HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::GetDeviceData", DID8_GetDeviceData, 5) {
+  PumpHostEventsIfStale();
   InputDevice* d = Dev(c);
   uint32_t obj_size = Arg(c, 1), out = Arg(c, 2), inout = Arg(c, 3), flags = Arg(c, 4);
   if (!d->acquired) return DIERR_NOTACQUIRED;

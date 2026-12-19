@@ -24,6 +24,12 @@ add_executable(depth_clear_test depth_clear_test.cpp)
 target_include_directories(depth_clear_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
 add_test(NAME depth_clear COMMAND depth_clear_test)
 
+# drs_control_test: DRS tier construction, serial gating, overload/recovery.
+add_executable(drs_control_test drs_control_test.cpp)
+target_include_directories(drs_control_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_compile_features(drs_control_test PRIVATE cxx_std_20)
+add_test(NAME drs_control COMMAND drs_control_test)
+
 # xlive_net_test: system link's parts without sockets (hle/xlive_net.h);
 # portable.
 add_executable(xlive_net_test xlive_net_test.cpp)
@@ -570,6 +576,12 @@ if(APPLE)
   target_link_libraries(rt_denoise_test PRIVATE recomp_gfx "-framework Metal" "-framework Foundation")
   add_test(NAME rt_denoise COMMAND rt_denoise_test)
   set_tests_properties(rt_denoise PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "MTL_DEBUG_LAYER=1")
+
+  add_executable(metalfx_v27_test metalfx_v27_test.mm)
+  set_source_files_properties(metalfx_v27_test.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-std=c++20")
+  target_link_libraries(metalfx_v27_test PRIVATE "-framework Metal" "-framework MetalFX" "-framework Foundation")
+  add_test(NAME metalfx_v27 COMMAND metalfx_v27_test)
+  set_tests_properties(metalfx_v27 PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "MTL_DEBUG_LAYER=1")
 endif()
 
 # metal_output_curve_test: the curve the Metal backend puts the frame
@@ -637,6 +649,14 @@ if(APPLE AND NOT RECOMP_IOS)
   add_test(NAME metal_target_device COMMAND metal_target_device_test)
   set_tests_properties(metal_target_device PROPERTIES SKIP_RETURN_CODE 77
     ENVIRONMENT "CFFIXED_USER_HOME=${CMAKE_CURRENT_BINARY_DIR}/metal_target_device_home")
+
+  add_executable(metal_depth_proxy_test metal_depth_proxy_test.cpp)
+  target_compile_features(metal_depth_proxy_test PRIVATE cxx_std_20)
+  target_include_directories(metal_depth_proxy_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+  target_link_libraries(metal_depth_proxy_test PRIVATE recomp_gfx recomp_hlsl SDL3::SDL3)
+  add_test(NAME metal_depth_proxy COMMAND metal_depth_proxy_test)
+  set_tests_properties(metal_depth_proxy PROPERTIES SKIP_RETURN_CODE 77
+    ENVIRONMENT "CFFIXED_USER_HOME=${CMAKE_CURRENT_BINARY_DIR}/metal_depth_proxy_home")
 endif()
 
 # metal_prewarm_test: PrewarmCaches (gfx/prewarm.h) on a cache folder of

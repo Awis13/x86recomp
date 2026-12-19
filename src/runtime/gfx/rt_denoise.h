@@ -106,6 +106,10 @@ struct RtDenoiseFrame {
 // where asked). False with why (where asked) otherwise.
 bool RtDenoiseSupported(id<MTLDevice> dev, std::string* why = nullptr, float* min_scale = nullptr,
                         float* max_scale = nullptr);
+// Whether MetalFX Frame Interpolation (MTLFXFrameInterpolator, macOS 26+) is
+// supported by `dev` (or the default GPU).
+bool FrameGenSupported(id<MTLDevice> dev);
+bool FrameGenSupportedHere();
 
 class RtDenoiser {
  public:
@@ -120,9 +124,10 @@ class RtDenoiser {
     // targets the backend draws.
     __unsafe_unretained id<MTLTexture> motion = nil, depth = nil;
     // The guides and masks (the kernels'), and the depth at the guides.
-    __unsafe_unretained id<MTLTexture> albedo = nil, normal = nil, roughness = nil, specular = nil, hit = nil,
-                                       reactive = nil, depth_lit = nil;
+    __unsafe_unretained id<MTLTexture> albedo = nil, prev_albedo = nil, normal = nil, roughness = nil, specular = nil,
+                                       hit = nil, reactive = nil, depth_lit = nil, prev_depth = nil;
     uint32_t w = 0, h = 0;
+    uint32_t out_w = 0, out_h = 0;
     bool hit_on = false;
   };
 
@@ -133,7 +138,11 @@ class RtDenoiser {
   // the hit distance input or not (remade, history and all, when any of
   // these changes: the objects let go added to `retired` where given).
   // False if MetalFX cannot make it (said on stderr).
-  bool Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_distance, std::vector<id>* retired = nullptr);
+  bool Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_distance, std::vector<id>* retired = nullptr) {
+    return Ensure(w, h, w, h, color, hit_distance, retired);
+  }
+  bool Ensure(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, MTLPixelFormat color, bool hit_distance,
+              std::vector<id>* retired = nullptr);
   const Set& Current() const { return set_; }
   MTLPixelFormat ColorFormat() const { return color_; }
   // The usage MetalFX asks of the colour it reads (after Ensure).
@@ -157,7 +166,8 @@ class RtDenoiser {
   // none traced this frame), the reactive pixels added to the 32-bit count
   // at `counts` + `offset`.
   void EncodeMasks(id<MTLCommandBuffer> cmd, const Set& s, id<MTLTexture> depth, id<MTLTexture> hit,
-                   id<MTLBuffer> counts, size_t offset) const;
+                   id<MTLBuffer> counts, size_t offset, bool has_prev = false,
+                   const float prev_m[16] = nullptr, bool reversed = false) const;
   // The denoise of `color` (Ensure's format and size, ColorUsage) into
   // `out` (NewOutput's), with the set's motion, depth, guides and masks.
   static void EncodeDenoise(id<MTLCommandBuffer> cmd, const Set& s, id<MTLTexture> color, id<MTLTexture> out,
@@ -168,8 +178,8 @@ class RtDenoiser {
   id<MTLComputePipelineState> guide_pipe_ = nil, mask_pipe_ = nil;
   // The set's owners.
   id scaler_ = nil;
-  id<MTLTexture> motion_ = nil, depth_ = nil, albedo_ = nil, normal_ = nil, roughness_ = nil, specular_ = nil,
-                 hit_ = nil, reactive_ = nil, depth_lit_ = nil;
+  id<MTLTexture> motion_ = nil, depth_ = nil, albedo_ = nil, prev_albedo_ = nil, normal_ = nil, roughness_ = nil,
+                 specular_ = nil, hit_ = nil, reactive_ = nil, depth_lit_ = nil, prev_depth_ = nil;
   Set set_;
   MTLPixelFormat color_ = MTLPixelFormatInvalid;
   MTLTextureUsage color_usage_ = 0, output_usage_ = 0;

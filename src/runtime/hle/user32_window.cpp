@@ -1331,8 +1331,11 @@ void DeliverHostEvent(const SDL_Event& e) {
 
 }  // namespace
 
+static Uint64 g_last_pump_ns = 0;
+
 void PumpHostEvents() {
   if (!g_sdl_up || !OnMainThread()) return;
+  g_last_pump_ns = SDL_GetTicksNS();
   InjectTestStall();
   SDL_Event e;
   while (SDL_PollEvent(&e)) {
@@ -1360,6 +1363,13 @@ void PumpHostEvents() {
   InjectTestInput();
   InjectLiveInput();
   WatchdogHeartbeat();
+}
+
+void PumpHostEventsIfStale() {
+  if (!g_sdl_up || !OnMainThread()) return;
+  const Uint64 now = SDL_GetTicksNS();
+  if (now - g_last_pump_ns < 250000ull) return;
+  PumpHostEvents();
 }
 
 uint32_t DcForWindow(uint32_t hwnd) { return hwnd ? 0x40000000u | hwnd : 0x00D00001u; }

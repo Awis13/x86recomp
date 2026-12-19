@@ -28,9 +28,10 @@ struct RtDenoiseGuideParams {
   uint spec_channel, gloss_channel, pad0, pad1;
 };
 struct RtDenoiseMaskParams {
+  float4x4 m;
   uint2 size;
   float sky_distance;
-  uint hit;
+  uint flags;  // bit 0: hit valid, bit 1: prev_albedo valid, bit 2: prev_depth+m valid, bit 3: reversed
 };
 // Texel of t at pixel gid of a size-sized grid (nearest, scaled).
 template <typename T>
@@ -71,20 +72,91 @@ kernel void rt_denoise_guides_cs(constant RtDenoiseGuideParams& p [[buffer(0)]],
   out_specular.write(half4(half3(saturate(p.spec_scale * spec * f)), 1.0h), gid);
   depth_lit.write(float4(depth.read(rt_dn_at(depth, gid, p.size))), gid);
 }
+static float rt_dn_depth_disocc(texture2d<float, access::read> depth_lit,
+                                texture2d<float, access::read> prev_depth,
+                                constant RtDenoiseMaskParams& p, int2 px, int2 sz) {
+  const uint2 upx = uint2(clamp(px, int2(0), sz - 1));
+  const float d = depth_lit.read(upx).r;
+  const float2 uv = (float2(upx) + 0.5) / float2(p.size);
+  const float4 prev_h = p.m * float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
+  if (prev_h.w <= 1e-6) return 1.0;
+  const float2 pr = prev_h.xy / prev_h.w;
+  const float2 prev_uv = float2(pr.x * 0.5 + 0.5, 0.5 - pr.y * 0.5);
+  if (any(prev_uv < 0.0) || any(prev_uv > 1.0)) return 1.0;
+  const bool rev = (p.flags & 8u) != 0u;
+  float exp_d = prev_h.z / prev_h.w;
+  if (rev) exp_d = 1.0 - exp_d;
+  const int2 ppx = clamp(int2(prev_uv * float2(sz)), int2(0), sz - 1);
+  float pd_lo = 1.0, pd_hi = 0.0;
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      const float pd = prev_depth.read(uint2(clamp(ppx + int2(dx, dy), int2(0), sz - 1))).r;
+      pd_lo = min(pd_lo, pd);
+      pd_hi = max(pd_hi, pd);
+    }
+  }
+  if (rev && exp_d < 1e-5 && pd_hi < 1e-5) return 0.0;
+  const float d_err = max(max(pd_lo - exp_d, exp_d - pd_hi), 0.0);
+  const float denom = rev ? max(max(exp_d, pd_hi), 1e-4) : max(1.0 - min(exp_d, pd_lo), 1e-4);
+  return smoothstep(0.035, 0.11, d_err / denom);
+}
 kernel void rt_denoise_masks_cs(constant RtDenoiseMaskParams& p [[buffer(0)]],
                                 device atomic_uint* counts [[buffer(1)]],
                                 depth2d<float, access::read> depth [[texture(0)]],
                                 texture2d<float, access::read> depth_lit [[texture(1)]],
                                 texture2d<half, access::read> hit [[texture(2)]],
-                                texture2d<half, access::write> reactive [[texture(3)]],
-                                texture2d<half, access::write> hit_out [[texture(4)]],
+                                texture2d<half, access::read> albedo [[texture(3)]],
+                                texture2d<half, access::read> prev_albedo [[texture(4)]],
+                                texture2d<half, access::read> motion [[texture(5)]],
+                                texture2d<half, access::write> reactive [[texture(6)]],
+                                texture2d<half, access::write> hit_out [[texture(7)]],
+                                texture2d<float, access::read> prev_depth [[texture(8)]],
                                 uint2 gid [[thread_position_in_grid]]) {
   const bool in = gid.x < p.size.x && gid.y < p.size.y;
   bool moved = false;
   if (in) {
     moved = depth.read(rt_dn_at(depth, gid, p.size)) != depth_lit.read(gid).r;
-    reactive.write(half4(moved ? 1.0h : 0.0h), gid);
-    float d = p.hit != 0u ? float(hit.read(rt_dn_at(hit, gid, p.size)).r) : 0.0;
+    float react = moved ? 1.0 : 0.0;
+    const int2 ig = int2(gid);
+    const int2 sz = int2(p.size);
+    // Depth disocclusion / moving-object check (dark-on-dark cars, Niko, peds).
+    if (!moved && (p.flags & 4u) != 0u) {
+      float dr = rt_dn_depth_disocc(depth_lit, prev_depth, p, ig, sz);
+      if (dr < 0.99) dr = max(dr, rt_dn_depth_disocc(depth_lit, prev_depth, p, ig + int2(1, 0), sz));
+      if (dr < 0.99) dr = max(dr, rt_dn_depth_disocc(depth_lit, prev_depth, p, ig + int2(-1, 0), sz));
+      if (dr < 0.99) dr = max(dr, rt_dn_depth_disocc(depth_lit, prev_depth, p, ig + int2(0, 1), sz));
+      if (dr < 0.99) dr = max(dr, rt_dn_depth_disocc(depth_lit, prev_depth, p, ig + int2(0, -1), sz));
+      react = max(react, dr);
+      if (react > 0.25) moved = true;
+    }
+    // Detect moving G-buffer geometry whose depth matched (e.g. rotating wheels,
+    // animated textures): compare camera-reprojected noise-free previous-frame
+    // G-buffer albedo against the current 3x3 albedo bounds.
+    if (react < 0.99 && (p.flags & 2u) != 0u) {
+      const float2 inv_sz = 1.0 / float2(p.size);
+      const float2 uv = (float2(gid) + 0.5) * inv_sz;
+      const float2 prev_uv = uv + float2(motion.read(gid).rg);
+      if (prev_uv.x >= 0.0 && prev_uv.x < 1.0 && prev_uv.y >= 0.0 && prev_uv.y < 1.0) {
+        const uint2 pxy = min(uint2(prev_uv * float2(p.size)), p.size - 1u);
+        const float3 prev_a = float3(prev_albedo.read(pxy).rgb);
+        const int2 lim = sz - 1;
+        float3 mn = float3(1e6), mx = float3(-1e6);
+        for (int dy = -1; dy <= 1; dy++) {
+          for (int dx = -1; dx <= 1; dx++) {
+            const uint2 q = uint2(clamp(ig + int2(dx, dy), int2(0), lim));
+            const float3 a = float3(albedo.read(q).rgb);
+            mn = min(mn, a);
+            mx = max(mx, a);
+          }
+        }
+        const float3 excess = max(max(mn - prev_a, prev_a - mx), float3(0.0));
+        const float diff = max(excess.r, max(excess.g, excess.b));
+        react = max(react, saturate((diff - 0.04) * 5.0) * 0.90);
+        if (react > 0.25) moved = true;
+      }
+    }
+    reactive.write(half4(half(react)), gid);
+    float d = (p.flags & 1u) != 0u ? float(hit.read(rt_dn_at(hit, gid, p.size)).r) : 0.0;
     hit_out.write(half4(half(d > 0.0 ? d : p.sky_distance)), gid);
   }
   const uint n = simd_sum(moved ? 1u : 0u);
@@ -93,11 +165,12 @@ kernel void rt_denoise_masks_cs(constant RtDenoiseMaskParams& p [[buffer(0)]],
 )";
 
 struct RtDenoiseMaskParams {
+  float m[16];
   uint32_t size[2];
   float sky_distance;
-  uint32_t hit;
+  uint32_t flags;
 };
-static_assert(sizeof(RtDenoiseMaskParams) == 16, "kRtDenoiseMsl's RtDenoiseMaskParams");
+static_assert(sizeof(RtDenoiseMaskParams) == 80, "kRtDenoiseMsl's RtDenoiseMaskParams");
 
 id<MTLTexture> PrivateTexture(id<MTLDevice> dev, MTLPixelFormat pf, uint32_t w, uint32_t h, MTLTextureUsage usage) {
   MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf
@@ -185,6 +258,18 @@ bool RtDenoiseSupported(id<MTLDevice> dev, std::string* why, float* min_scale, f
   return no("it needs macOS 26 or iOS 26");
 }
 
+bool FrameGenSupported(id<MTLDevice> dev) {
+  if (!dev) return false;
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+  if (@available(macOS 26.0, iOS 26.0, *)) {
+    return [MTLFXFrameInterpolatorDescriptor supportsDevice:dev];
+  }
+#endif
+  return false;
+}
+
+bool FrameGenSupportedHere() { return FrameGenSupported(MTLCreateSystemDefaultDevice()); }
+
 std::unique_ptr<RtDenoiser> RtDenoiser::Make(id<MTLDevice> dev, std::string* why) {
   if (!RtDenoiseSupported(dev, why)) return nullptr;
   auto m = std::make_unique<RtDenoiser>();
@@ -205,16 +290,21 @@ std::unique_ptr<RtDenoiser> RtDenoiser::Make(id<MTLDevice> dev, std::string* why
   return m;
 }
 
-bool RtDenoiser::Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_distance, std::vector<id>* retired) {
-  if (scaler_ && w == set_.w && h == set_.h && color == color_ && hit_distance == set_.hit_on) return true;
+bool RtDenoiser::Ensure(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, MTLPixelFormat color,
+                        bool hit_distance, std::vector<id>* retired) {
+  if (scaler_ && in_w == set_.w && in_h == set_.h && out_w == set_.out_w && out_h == set_.out_h && color == color_ &&
+      hit_distance == set_.hit_on)
+    return true;
   if (retired)
-    for (id o : {scaler_, (id)motion_, (id)depth_, (id)albedo_, (id)normal_, (id)roughness_, (id)specular_, (id)hit_,
-                 (id)reactive_, (id)depth_lit_})
+    for (id o : {scaler_, (id)motion_, (id)depth_, (id)albedo_, (id)prev_albedo_, (id)normal_, (id)roughness_,
+                 (id)specular_, (id)hit_, (id)reactive_, (id)depth_lit_, (id)prev_depth_})
       if (o) retired->push_back(o);
   scaler_ = nil;
-  motion_ = depth_ = albedo_ = normal_ = roughness_ = specular_ = hit_ = reactive_ = depth_lit_ = nil;
+  motion_ = depth_ = albedo_ = prev_albedo_ = normal_ = roughness_ = specular_ = hit_ = reactive_ = depth_lit_ =
+      prev_depth_ = nil;
   set_ = Set{};
-  if (!w || !h) return false;
+  if (!in_w || !in_h || !out_w || !out_h) return false;
+  const uint32_t w = in_w, h = in_h;
   if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, *)) {
     MTLFXTemporalDenoisedScalerDescriptor* sd = [MTLFXTemporalDenoisedScalerDescriptor new];
     sd.colorTextureFormat = color;
@@ -231,13 +321,16 @@ bool RtDenoiser::Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_d
     sd.denoiseStrengthMaskTextureEnabled = NO;
     sd.transparencyOverlayTextureEnabled = NO;
     sd.autoExposureEnabled = YES;
+    sd.requiresSynchronousInitialization = YES;
     sd.outputTextureFormat = color;
-    sd.inputWidth = sd.outputWidth = w;
-    sd.inputHeight = sd.outputHeight = h;
+    sd.inputWidth = in_w;
+    sd.inputHeight = in_h;
+    sd.outputWidth = out_w;
+    sd.outputHeight = out_h;
     id<MTLFXTemporalDenoisedScaler> sc = [sd newTemporalDenoisedScalerWithDevice:dev_];
     if (!sc) {
-      std::fprintf(stderr, "gfx: MetalFX's denoiser for %ux%u (pixel format %lu) could not be made\n", w, h,
-                   (unsigned long)color);
+      std::fprintf(stderr, "gfx: MetalFX's denoiser for %ux%u -> %ux%u (pixel format %lu) could not be made\n", in_w,
+                   in_h, out_w, out_h, (unsigned long)color);
       return false;
     }
     // The reactive mask's usage has a new name from macOS 27 and iOS 27 on;
@@ -256,14 +349,16 @@ bool RtDenoiser::Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_d
     depth_ = PrivateTexture(dev_, MTLPixelFormatDepth32Float, w, h,
                             MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | sc.depthTextureUsage);
     albedo_ = PrivateTexture(dev_, MTLPixelFormatRGBA16Float, w, h, rw | sc.diffuseAlbedoTextureUsage);
+    prev_albedo_ = PrivateTexture(dev_, MTLPixelFormatRGBA16Float, w, h, MTLTextureUsageShaderRead);
     normal_ = PrivateTexture(dev_, MTLPixelFormatRGBA16Float, w, h, rw | sc.normalTextureUsage);
     roughness_ = PrivateTexture(dev_, MTLPixelFormatR16Float, w, h, rw | sc.roughnessTextureUsage);
     specular_ = PrivateTexture(dev_, MTLPixelFormatRGBA16Float, w, h, rw | sc.specularAlbedoTextureUsage);
     hit_ = PrivateTexture(dev_, MTLPixelFormatR16Float, w, h, rw | sc.specularHitDistanceTextureUsage);
     reactive_ = PrivateTexture(dev_, MTLPixelFormatR8Unorm, w, h, rw | reactive_usage);
     depth_lit_ = PrivateTexture(dev_, MTLPixelFormatR32Float, w, h, rw);
-    if (!motion_ || !depth_ || !albedo_ || !normal_ || !roughness_ || !specular_ || !hit_ || !reactive_ ||
-        !depth_lit_)
+    prev_depth_ = PrivateTexture(dev_, MTLPixelFormatR32Float, w, h, MTLTextureUsageShaderRead);
+    if (!motion_ || !depth_ || !albedo_ || !prev_albedo_ || !normal_ || !roughness_ || !specular_ || !hit_ ||
+        !reactive_ || !depth_lit_ || !prev_depth_)
       return false;
     color_usage_ = sc.colorTextureUsage;
     output_usage_ = sc.outputTextureUsage;
@@ -273,17 +368,21 @@ bool RtDenoiser::Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_d
     set_.motion = motion_;
     set_.depth = depth_;
     set_.albedo = albedo_;
+    set_.prev_albedo = prev_albedo_;
     set_.normal = normal_;
     set_.roughness = roughness_;
     set_.specular = specular_;
     set_.hit = hit_;
     set_.reactive = reactive_;
     set_.depth_lit = depth_lit_;
+    set_.prev_depth = prev_depth_;
     set_.w = w;
     set_.h = h;
+    set_.out_w = out_w;
+    set_.out_h = out_h;
     set_.hit_on = hit_distance;
-    std::fprintf(stderr, "gfx: MetalFX's denoiser %ux%u (pixel format %lu)%s\n", w, h, (unsigned long)color,
-                 hit_distance ? ", with the reflections' hit distance" : "");
+    std::fprintf(stderr, "gfx: MetalFX's denoiser %ux%u -> %ux%u (pixel format %lu)%s\n", in_w, in_h, out_w, out_h,
+                 (unsigned long)color, hit_distance ? ", with the reflections' hit distance" : "");
     return true;
   }
   return false;
@@ -291,7 +390,7 @@ bool RtDenoiser::Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_d
 
 id<MTLTexture> RtDenoiser::NewOutput(MTLTextureUsage extra) const {
   if (!scaler_) return nil;
-  return PrivateTexture(dev_, color_, set_.w, set_.h, extra | OutputUsage());
+  return PrivateTexture(dev_, color_, set_.out_w, set_.out_h, extra | OutputUsage());
 }
 
 void RtDenoiser::EncodeGuides(id<MTLCommandBuffer> cmd, const Set& t, id<MTLTexture> albedo, id<MTLTexture> normal,
@@ -317,20 +416,40 @@ void RtDenoiser::EncodeGuides(id<MTLCommandBuffer> cmd, const Set& t, id<MTLText
 }
 
 void RtDenoiser::EncodeMasks(id<MTLCommandBuffer> cmd, const Set& t, id<MTLTexture> depth, id<MTLTexture> hit,
-                             id<MTLBuffer> counts, size_t offset) const {
+                             id<MTLBuffer> counts, size_t offset, bool has_prev,
+                             const float prev_m[16], bool reversed) const {
   if (!t.scaler || !depth || !counts) return;
-  RtDenoiseMaskParams q{{t.w, t.h}, kRtReflectionSkyDistance, t.hit_on && hit ? 1u : 0u};
+  const uint32_t hit_flag = (t.hit_on && hit) ? 1u : 0u;
+  const uint32_t prev_flag = (has_prev && t.albedo && t.prev_albedo && t.motion) ? 2u : 0u;
+  const uint32_t depth_flag = (has_prev && prev_m && t.depth_lit && t.prev_depth) ? 4u : 0u;
+  const uint32_t rev_flag = reversed ? 8u : 0u;
+  RtDenoiseMaskParams q{};
+  if (prev_m) std::memcpy(q.m, prev_m, sizeof q.m);
+  q.size[0] = t.w;
+  q.size[1] = t.h;
+  q.sky_distance = kRtReflectionSkyDistance;
+  q.flags = hit_flag | prev_flag | depth_flag | rev_flag;
   id<MTLComputeCommandEncoder> e = TimedCompute(cmd, "denoise mask");
   [e setComputePipelineState:mask_pipe_];
   [e setBytes:&q length:sizeof q atIndex:0];
   [e setBuffer:counts offset:offset atIndex:1];
   [e setTexture:depth atIndex:0];
   [e setTexture:t.depth_lit atIndex:1];
-  [e setTexture:q.hit ? hit : t.roughness atIndex:2];  // (unread without one)
-  [e setTexture:t.reactive atIndex:3];
-  [e setTexture:t.hit atIndex:4];
+  [e setTexture:hit_flag ? hit : t.roughness atIndex:2];  // (unread without one)
+  [e setTexture:t.albedo atIndex:3];
+  [e setTexture:t.prev_albedo ? t.prev_albedo : t.albedo atIndex:4];
+  [e setTexture:t.motion atIndex:5];
+  [e setTexture:t.reactive atIndex:6];
+  [e setTexture:t.hit atIndex:7];
+  [e setTexture:t.prev_depth ? t.prev_depth : t.depth_lit atIndex:8];
   [e dispatchThreads:MTLSizeMake(t.w, t.h, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
   [e endEncoding];
+  if ((t.albedo && t.prev_albedo) || (t.depth_lit && t.prev_depth)) {
+    id<MTLBlitCommandEncoder> bl = [cmd blitCommandEncoder];
+    if (t.albedo && t.prev_albedo) [bl copyFromTexture:t.albedo toTexture:t.prev_albedo];
+    if (t.depth_lit && t.prev_depth) [bl copyFromTexture:t.depth_lit toTexture:t.prev_depth];
+    [bl endEncoding];
+  }
 }
 
 void RtDenoiser::EncodeDenoise(id<MTLCommandBuffer> cmd, const Set& t, id<MTLTexture> color, id<MTLTexture> out,
