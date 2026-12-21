@@ -24,6 +24,15 @@ add_executable(depth_clear_test depth_clear_test.cpp)
 target_include_directories(depth_clear_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
 add_test(NAME depth_clear COMMAND depth_clear_test)
 
+# dxt_neon_test: the software DXT decoder's NEON palette expansion
+# (gfx/format.cpp, RECOMP_NEON_DXT=1) against the scalar one; ARM64, else
+# skipped.
+add_executable(dxt_neon_test dxt_neon_test.cpp)
+target_include_directories(dxt_neon_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_compile_features(dxt_neon_test PRIVATE cxx_std_20)
+target_compile_options(dxt_neon_test PRIVATE -O2)
+add_test(NAME dxt_neon COMMAND dxt_neon_test)
+
 # xlive_net_test: system link's parts without sockets (hle/xlive_net.h);
 # portable.
 add_executable(xlive_net_test xlive_net_test.cpp)
