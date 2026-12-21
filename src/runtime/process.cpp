@@ -326,13 +326,13 @@ static uint32_t RunGuestThread(Thread* t, gaddr entry,
 static void SpawnHostThread(void* (*fn)(void*), void* arg) {
   pthread_attr_t attr;
   int rc = pthread_attr_init(&attr);
-  if (rc) FatalF("pthread_attr_init failed (%d)", rc);
+  if (rc) FatalF("pthread_attr_init: %s (%d)", std::strerror(rc), rc);
   rc = pthread_attr_setstacksize(&attr, kWorkerHostStack);
-  if (rc) FatalF("pthread_attr_setstacksize(%zu) failed (%d)", kWorkerHostStack, rc);
+  if (rc) FatalF("pthread_attr_setstacksize(%zu): %s (%d)", kWorkerHostStack, std::strerror(rc), rc);
   pthread_t th;
   rc = pthread_create(&th, &attr, fn, arg);
   pthread_attr_destroy(&attr);
-  if (rc) FatalF("pthread_create (stack %zu) failed (%d)", kWorkerHostStack, rc);
+  if (rc) FatalF("pthread_create (stack %zu): %s (%d)", kWorkerHostStack, std::strerror(rc), rc);
   pthread_detach(th);
 }
 
