@@ -1,14 +1,11 @@
 // Format/FVF/primitive helpers shared by all backends.
 
 #include <algorithm>
-#if defined(__APPLE__) && defined(__aarch64__)
-#include <TargetConditionals.h>
-#if TARGET_OS_TV || defined(RECOMP_TV_NEON_DXT_TEST)
-#define RECOMP_TV_NEON_DXT 1
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#define RECOMP_NEON_DXT_PATH 1
 #include <arm_neon.h>
 #include <cstdlib>
 #include <cstring>
-#endif
 #endif
 #include "runtime/gfx/device.h"
 
@@ -92,9 +89,10 @@ void ColorBlock(const uint8_t* b, uint32_t out[16], bool dxt1) {
     pal[3][3] = 0;
   }
   const uint32_t idx = b[4] | b[5] << 8 | b[6] << 16 | uint32_t(b[7]) << 24;
-#if defined(RECOMP_TV_NEON_DXT)
+#if defined(RECOMP_NEON_DXT_PATH)
   if constexpr (Neon) {
-    // Pack four BGRA palette entries once, then expand four selectors per row.
+    // The four palette entries as A8R8G8B8 in one table; each row's byte of
+    // selectors becomes the table's byte indices (selector * 4 + 0..3).
     uint32_t colors[4];
     for (int i = 0; i < 4; ++i)
       colors[i] = pal[i][3] << 24 | pal[i][0] << 16 | pal[i][1] << 8 | pal[i][2];
@@ -155,10 +153,11 @@ static void DecodeBlocks(const uint8_t* src, uint32_t pitch, Format f, int w, in
 }
 
 void DecodeDxt(const uint8_t* src, uint32_t pitch, Format f, int w, int h, uint32_t* out) {
-#if defined(RECOMP_TV_NEON_DXT)
-  // Opt in once per process, not per block. Native BC uploads bypass this decoder.
+#if defined(RECOMP_NEON_DXT_PATH)
+  // RECOMP_NEON_DXT=1: the NEON palette expansion (bit-identical output),
+  // read once. Only textures decoded on the CPU (no BC support) come here.
   static const bool neon = [] {
-    const char* value = std::getenv("RECOMP_TV_NEON_DXT");
+    const char* value = std::getenv("RECOMP_NEON_DXT");
     return value && !std::strcmp(value, "1");
   }();
   if (neon) return DecodeBlocks<true>(src, pitch, f, w, h, out);
