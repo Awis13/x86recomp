@@ -2,6 +2,9 @@
 // host threads that run guest code.
 
 #include <pthread.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -49,6 +52,15 @@ gaddr g_next_teb = 0;  // the next TEB is below it (kTebTop, kTebTop64)
 // call depth, and lifted frames are larger than the originals, so be
 // generous; the memory is only touched as needed.
 constexpr size_t kHostStack = 256u << 20;
+
+// tvOS apps without Extended Virtual Addressing can run out of address
+// space reserving 256 MiB per worker. Leave the main stack and guest
+// allocations alone; only the secondary host threads use this limit.
+#if defined(__APPLE__) && TARGET_OS_TV
+constexpr size_t kWorkerHostStack = 16u << 20;
+#else
+constexpr size_t kWorkerHostStack = kHostStack;
+#endif
 
 // Slots of a thread's static TLS array (fs:[0x2C], gs:[0x58]): the EXE's
 // (0) and one per lifted DLL with static TLS (MapModule).
@@ -310,14 +322,17 @@ static uint32_t RunGuestThread(Thread* t, gaddr entry,
   return r;
 }
 
-// Starts fn(arg) on a new detached host thread with the big guest stack.
+// Starts fn(arg) on a new detached host worker thread.
 static void SpawnHostThread(void* (*fn)(void*), void* arg) {
   pthread_attr_t attr;
-  pthread_attr_init(&attr);
-  pthread_attr_setstacksize(&attr, kHostStack);
+  int rc = pthread_attr_init(&attr);
+  if (rc) FatalF("pthread_attr_init failed (%d)", rc);
+  rc = pthread_attr_setstacksize(&attr, kWorkerHostStack);
+  if (rc) FatalF("pthread_attr_setstacksize(%zu) failed (%d)", kWorkerHostStack, rc);
   pthread_t th;
-  if (pthread_create(&th, &attr, fn, arg) != 0) FatalF("pthread_create failed");
+  rc = pthread_create(&th, &attr, fn, arg);
   pthread_attr_destroy(&attr);
+  if (rc) FatalF("pthread_create (stack %zu) failed (%d)", kWorkerHostStack, rc);
   pthread_detach(th);
 }
 
