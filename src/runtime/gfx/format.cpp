@@ -1,6 +1,15 @@
 // Format/FVF/primitive helpers shared by all backends.
 
 #include <algorithm>
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <TargetConditionals.h>
+#if TARGET_OS_TV || defined(RECOMP_TV_NEON_DXT_TEST)
+#define RECOMP_TV_NEON_DXT 1
+#include <arm_neon.h>
+#include <cstdlib>
+#include <cstring>
+#endif
+#endif
 #include "runtime/gfx/device.h"
 
 namespace recomp::gfx {
@@ -60,6 +69,7 @@ uint32_t RowCount(Format f, uint32_t height) {
 namespace {
 // One 4x4 colour block into A8R8G8B8 texels; DXT1 has the 3-colour mode
 // with transparent black.
+template <bool Neon>
 void ColorBlock(const uint8_t* b, uint32_t out[16], bool dxt1) {
   const uint32_t c0 = b[0] | b[1] << 8, c1 = b[2] | b[3] << 8;
   uint32_t pal[4][4];  // r, g, b, a
@@ -82,6 +92,23 @@ void ColorBlock(const uint8_t* b, uint32_t out[16], bool dxt1) {
     pal[3][3] = 0;
   }
   const uint32_t idx = b[4] | b[5] << 8 | b[6] << 16 | uint32_t(b[7]) << 24;
+#if defined(RECOMP_TV_NEON_DXT)
+  if constexpr (Neon) {
+    // Pack four BGRA palette entries once, then expand four selectors per row.
+    uint32_t colors[4];
+    for (int i = 0; i < 4; ++i)
+      colors[i] = pal[i][3] << 24 | pal[i][0] << 16 | pal[i][1] << 8 | pal[i][2];
+    const auto lut = vreinterpretq_u8_u32(vld1q_u32(colors));
+    const int8x16_t shifts = {2,2,2,2, 0,0,0,0, -2,-2,-2,-2, -4,-4,-4,-4};
+    const uint8x16_t offsets = {0,1,2,3, 0,1,2,3, 0,1,2,3, 0,1,2,3};
+    for (int row = 0; row < 4; ++row) {
+      auto index = vshlq_u8(vdupq_n_u8(b[4 + row]), shifts);
+      auto bytes = vorrq_u8(vandq_u8(index, vdupq_n_u8(12)), offsets);
+      vst1q_u32(out + row * 4, vreinterpretq_u32_u8(vqtbl1q_u8(lut, bytes)));
+    }
+    return;
+  }
+#endif
   for (int i = 0; i < 16; i++) {
     const uint32_t* p = pal[(idx >> (2 * i)) & 3];
     out[i] = p[3] << 24 | p[0] << 16 | p[1] << 8 | p[2];
@@ -89,7 +116,8 @@ void ColorBlock(const uint8_t* b, uint32_t out[16], bool dxt1) {
 }
 }  // namespace
 
-void DecodeDxt(const uint8_t* src, uint32_t pitch, Format f, int w, int h, uint32_t* out) {
+template <bool Neon>
+static void DecodeBlocks(const uint8_t* src, uint32_t pitch, Format f, int w, int h, uint32_t* out) {
   const bool dxt1 = f == Format::DXT1;
   const bool explicit_alpha = f == Format::DXT2 || f == Format::DXT3;
   const int bw = (w + 3) / 4, bh = (h + 3) / 4, bsize = dxt1 ? 8 : 16;
@@ -98,9 +126,9 @@ void DecodeDxt(const uint8_t* src, uint32_t pitch, Format f, int w, int h, uint3
       const uint8_t* b = src + size_t(by) * pitch + size_t(bx) * bsize;
       uint32_t px[16];
       if (dxt1) {
-        ColorBlock(b, px, true);
+        ColorBlock<Neon>(b, px, true);
       } else {
-        ColorBlock(b + 8, px, false);
+        ColorBlock<Neon>(b + 8, px, false);
         uint32_t a[16];
         if (explicit_alpha) {  // 4 bits a texel
           for (int i = 0; i < 16; i++) a[i] = ((b[i / 2] >> (4 * (i & 1))) & 15) * 17;
@@ -124,6 +152,18 @@ void DecodeDxt(const uint8_t* src, uint32_t pitch, Format f, int w, int h, uint3
           out[size_t(by * 4 + y) * w + bx * 4 + x] = px[y * 4 + x];
     }
   }
+}
+
+void DecodeDxt(const uint8_t* src, uint32_t pitch, Format f, int w, int h, uint32_t* out) {
+#if defined(RECOMP_TV_NEON_DXT)
+  // Opt in once per process, not per block. Native BC uploads bypass this decoder.
+  static const bool neon = [] {
+    const char* value = std::getenv("RECOMP_TV_NEON_DXT");
+    return value && !std::strcmp(value, "1");
+  }();
+  if (neon) return DecodeBlocks<true>(src, pitch, f, w, h, out);
+#endif
+  DecodeBlocks<false>(src, pitch, f, w, h, out);
 }
 
 uint8_t MinAlpha(const uint8_t* src, uint32_t pitch, Format f, int w, int h) {
