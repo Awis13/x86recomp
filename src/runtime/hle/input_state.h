@@ -42,6 +42,24 @@ using RawInputSink = void (*)(const RawInput&);
 // One sink (the DirectInput HLE); null to stop.
 void SetRawInputSink(RawInputSink sink);
 
+// Mouse input a port takes for itself (a menu of its own over the game):
+// asked on the main thread for each motion (its two parts), turn of the
+// wheel (value a) and button press (SDL's button number, a) before the game
+// sees it; true keeps it from the game. A button's release (kRelease) is only
+// told: it always goes through.
+enum class PointerInput { kMotion, kWheel, kButton, kRelease };
+using PointerFilter = bool (*)(PointerInput kind, float a, float b);
+void SetPointerFilter(PointerFilter filter);  // null: none
+// The same for keys (Windows virtual keys, repeats as further presses);
+// here releases are asked for too.
+using KeyFilter = bool (*)(uint8_t vk, bool down);
+void SetKeyFilter(KeyFilter filter);  // null: none
+// Gives the game a key or a mouse button (SDL's number) as if the player had
+// pressed or let go of it, past the filters. From any thread; it arrives
+// with the game's next look at its messages.
+void SendKeyToGame(uint8_t vk, bool down);
+void SendButtonToGame(uint8_t sdl_button, bool down);
+
 // <ID>_INPUT_LIVE's `pad` and `stick` lines drive the virtual test pad,
 // which xinput.cpp (a library above the runtime) registers here.
 struct TestPadHooks {

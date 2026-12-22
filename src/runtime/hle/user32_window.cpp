@@ -515,6 +515,41 @@ void FreePointer(uint32_t hwnd, bool freed) {
   }
 }
 
+std::atomic<PointerFilter> g_pointer_filter{nullptr};
+
+// Whether the port took this mouse event (SetPointerFilter).
+bool PointerTaken(const SDL_Event& e) {
+  const PointerFilter f = g_pointer_filter.load(std::memory_order_relaxed);
+  if (!f || g_pointer_freed) return false;
+  switch (e.type) {
+    case SDL_EVENT_MOUSE_MOTION: return f(PointerInput::kMotion, e.motion.xrel, e.motion.yrel);
+    case SDL_EVENT_MOUSE_WHEEL: return f(PointerInput::kWheel, e.wheel.y, 0);
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: return f(PointerInput::kButton, e.button.button, 0);
+    case SDL_EVENT_MOUSE_BUTTON_UP: f(PointerInput::kRelease, e.button.button, 0); return false;
+    default: return false;
+  }
+}
+
+std::atomic<KeyFilter> g_key_filter{nullptr};
+
+// What the port gives the game itself (SendKeyToGame, SendButtonToGame).
+struct PortInput {
+  bool key;
+  uint8_t code;
+  bool down;
+};
+std::mutex g_port_input_mu;
+std::vector<PortInput> g_port_input;
+bool g_port_input_now = false;  // main thread: this event is one of them
+
+bool KeyTaken(const SDL_Event& e) {
+  if (e.type != SDL_EVENT_KEY_DOWN && e.type != SDL_EVENT_KEY_UP) return false;
+  const KeyFilter f = g_key_filter.load(std::memory_order_relaxed);
+  if (!f) return false;
+  const uint8_t vk = VkFromScancode(e.key.scancode);
+  return vk && f(vk, e.type == SDL_EVENT_KEY_DOWN);
+}
+
 // Windows the player sizes and moves freely (the window policy): the frame is fitted to the host window
 // (MapToClient), and the system's fullscreen switch fills that display.
 SDL_WindowFlags PlayerSizedFlag() {
@@ -522,6 +557,7 @@ SDL_WindowFlags PlayerSizedFlag() {
 }
 
 void HandleSdlEvent(const SDL_Event& e) {
+  if (!g_port_input_now && (PointerTaken(e) || KeyTaken(e))) return;
   switch (e.type) {
     case SDL_EVENT_QUIT: {
       std::lock_guard<std::recursive_mutex> l(g_mu);
@@ -1159,9 +1195,57 @@ TestPadHooks g_test_pad_hooks;
 
 }  // namespace
 
+void SetPointerFilter(PointerFilter filter) { g_pointer_filter = filter; }
+void SetKeyFilter(KeyFilter filter) { g_key_filter = filter; }
+
+void SendKeyToGame(uint8_t vk, bool down) {
+  std::lock_guard<std::mutex> l(g_port_input_mu);
+  g_port_input.push_back({true, vk, down});
+}
+void SendButtonToGame(uint8_t sdl_button, bool down) {
+  std::lock_guard<std::mutex> l(g_port_input_mu);
+  g_port_input.push_back({false, sdl_button, down});
+}
+
 void SetTestPadHooks(const TestPadHooks& hooks) { g_test_pad_hooks = hooks; }
 
 namespace {
+
+void InjectPortInput() {
+  std::vector<PortInput> now;
+  {
+    std::lock_guard<std::mutex> l(g_port_input_mu);
+    if (g_port_input.empty()) return;
+    now.swap(g_port_input);
+  }
+  SDL_WindowID id = 0;
+  {
+    std::lock_guard<std::recursive_mutex> l(g_mu);
+    for (auto& [h, w] : g_windows)
+      if (w.sdl && !w.destroyed) id = SDL_GetWindowID(w.sdl);
+  }
+  if (!id) return;
+  g_port_input_now = true;
+  for (const PortInput& p : now) {
+    SDL_Event e{};
+    if (p.key) {
+      for (int sc = 1; sc < SDL_SCANCODE_COUNT && !e.key.scancode; sc++)
+        if (VkFromScancode(SDL_Scancode(sc)) == p.code) e.key.scancode = SDL_Scancode(sc);
+      if (!e.key.scancode) continue;
+      e.type = p.down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+      e.key.down = p.down;
+      e.key.windowID = id;
+    } else {
+      e.type = p.down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+      e.button.button = p.code;
+      e.button.down = p.down;
+      e.button.clicks = 1;
+      e.button.windowID = id;
+    }
+    HandleSdlEvent(e);
+  }
+  g_port_input_now = false;
+}
 
 // Test hook: <ID>_INPUT_LIVE=<file> is read while the game runs: lines
 // appended to it act at once, for driving a game interactively from
@@ -1358,6 +1442,7 @@ void PumpHostEvents() {
   }
   InjectTestFocus();
   InjectTestInput();
+  InjectPortInput();
   InjectLiveInput();
   WatchdogHeartbeat();
 }

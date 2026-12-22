@@ -244,7 +244,8 @@ add_library(recomp_gfx SHARED
   src/runtime/gfx/shader_compile.cpp
   src/runtime/gfx/target_size.cpp
   src/runtime/gfx/frame_log.cpp
-  src/runtime/achievements.cpp)
+  src/runtime/achievements.cpp
+  src/runtime/present_layers.cpp)
 target_include_directories(recomp_gfx PUBLIC src)
 target_compile_features(recomp_gfx PUBLIC cxx_std_20)
 # Shaders translated at run time (Direct3D 9) are compiled then: glslang

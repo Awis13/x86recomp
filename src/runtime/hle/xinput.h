@@ -33,6 +33,11 @@ struct PadState {
 // none is connected there.
 bool ReadPad(uint32_t index, PadState* out);
 
+// A pad's state on its way to the game (XInputGetState), for a port to read
+// and change: XINPUT_GAMEPAD, 12 bytes. Called on the game's thread.
+using PadFilter = void (*)(uint32_t index, uint8_t gamepad[12]);
+void SetPadFilter(PadFilter filter);  // null: none
+
 // Rumble on the pad at `index` (motor speeds 0..65535) for `ms`; 0, 0
 // stops it. No effect without a pad or motors.
 void RumblePad(uint32_t index, uint16_t low, uint16_t high, uint32_t ms);

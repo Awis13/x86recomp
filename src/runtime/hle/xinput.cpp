@@ -13,6 +13,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <mutex>
 
@@ -176,6 +177,8 @@ void ReadGamepad(SDL_Gamepad* gp, uint8_t out[12]) {
   std::memcpy(out + 4, sticks, 8);
 }
 
+std::atomic<PadFilter> g_pad_filter{nullptr};
+
 // XInputGetState(dwUserIndex, pState): XINPUT_STATE {dwPacketNumber,
 // XINPUT_GAMEPAD}; the packet number changes when the state does.
 HLE_NAMED("xinput1_3.dll", "#2", XInputGetState, 2) {
@@ -185,6 +188,7 @@ HLE_NAMED("xinput1_3.dll", "#2", XInputGetState, 2) {
   if (!Arg(c, 1)) return ERROR_BAD_ARGUMENTS;
   uint8_t g[12];
   ReadGamepad(p->gp, g);
+  if (const PadFilter f = g_pad_filter.load(std::memory_order_relaxed)) f(Arg(c, 0), g);
   if (std::memcmp(g, p->last, sizeof g) != 0) {
     std::memcpy(p->last, g, sizeof g);
     p->packet++;
@@ -235,6 +239,8 @@ HLE_NAMED("xinput1_3.dll", "#4", XInputGetCapabilities, 3) {
 
 }  // namespace
 
+void SetPadFilter(PadFilter filter) { g_pad_filter = filter; }
+
 bool ReadPad(uint32_t index, PadState* out) {
   std::lock_guard<std::mutex> l(g_mu);
   Pad* p = PadAt(index);
@@ -243,6 +249,32 @@ bool ReadPad(uint32_t index, PadState* out) {
     out->axis[a] = SDL_GetGamepadAxis(p->gp, SDL_GamepadAxis(a));
   for (int b = 0; b < 32; b++)
     out->button[b] = b < SDL_GAMEPAD_BUTTON_COUNT && SDL_GetGamepadButton(p->gp, SDL_GamepadButton(b));
+  // What the port's filter keeps from XInput it keeps from here as well.
+  if (const PadFilter f = g_pad_filter.load(std::memory_order_relaxed)) {
+    uint8_t raw[12], g[12];
+    ReadGamepad(p->gp, raw);
+    std::memcpy(g, raw, sizeof g);
+    f(index, g);
+    if (std::memcmp(g, raw, sizeof g) != 0) {
+      static constexpr struct {
+        uint16_t bit;
+        SDL_GamepadButton button;
+      } kButtons[] = {
+          {0x0001, SDL_GAMEPAD_BUTTON_DPAD_UP},       {0x0002, SDL_GAMEPAD_BUTTON_DPAD_DOWN},
+          {0x0004, SDL_GAMEPAD_BUTTON_DPAD_LEFT},     {0x0008, SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
+          {0x0040, SDL_GAMEPAD_BUTTON_LEFT_STICK},    {0x0080, SDL_GAMEPAD_BUTTON_RIGHT_STICK},
+          {0x0100, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER}, {0x0200, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER},
+          {0x2000, SDL_GAMEPAD_BUTTON_EAST},          {0x4000, SDL_GAMEPAD_BUTTON_WEST},
+          {0x8000, SDL_GAMEPAD_BUTTON_NORTH}};
+      const uint16_t was = uint16_t(raw[0] | raw[1] << 8), now = uint16_t(g[0] | g[1] << 8);
+      for (const auto& b : kButtons)
+        if ((was ^ now) & b.bit) out->button[b.button] = (now & b.bit) != 0;
+      if (g[2] != raw[2]) out->axis[SDL_GAMEPAD_AXIS_LEFT_TRIGGER] = 0;
+      if (g[3] != raw[3]) out->axis[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER] = 0;
+      if (std::memcmp(g + 8, raw + 8, 4) != 0)
+        out->axis[SDL_GAMEPAD_AXIS_RIGHTX] = out->axis[SDL_GAMEPAD_AXIS_RIGHTY] = 0;
+    }
+  }
   return true;
 }
 
