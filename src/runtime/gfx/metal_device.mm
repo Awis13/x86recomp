@@ -5922,15 +5922,15 @@ void main() {
                                        back = backbuffer_;
     const int bw = bb_w_, bh = bb_h_;
     const int lw = int(low.width), lh = int(low.height);
-    // Under a port's dimmed frame at its full amount nothing of the scene is
-    // seen sharp: its anti-aliasing and scaling are left out, but for those
-    // that need every frame for their history.
+    // Under a port's dimmed frame hardly anything of the scene is seen sharp,
+    // at its full amount nothing: its anti-aliasing and scaling are left out,
+    // but for those that need every frame for their history.
     const PresentDim dim = PresentDimNow();
-    const bool covered = dim.amount >= 1 && !dim_failed_;
-    if (covered && !fog_frame_ && low != back &&
-        (upscaler_ == Upscaler::Smaa || upscaler_ == Upscaler::MetalFXSpatial) && Dim(back, false, dim, low)) {
+    const bool covered = dim.amount >= 0.3f && !dim_failed_;
+    const bool plain = covered && low != back && (upscaler_ == Upscaler::Smaa || upscaler_ == Upscaler::MetalFXSpatial);
+    if (plain && dim.amount >= 1 && !fog_frame_ && Dim(back, false, dim, low)) {
       dimmed_ = true;
-    } else if (upscaler_ == Upscaler::Smaa) {
+    } else if (upscaler_ == Upscaler::Smaa && !plain) {
       SmaaEncode(low, back);
     } else if (upscaler_ == Upscaler::Taa && scene_depth_ && HaveCamera() && EnsureTaa()) {
       struct {  // taa_cs's TaaParams
@@ -6044,7 +6044,7 @@ void main() {
         [bl copyFromTexture:out toTexture:back];
         [bl endEncoding];
       });
-    } else if (upscaler_ == Upscaler::MetalFXSpatial && EnsureSpatial()) {
+    } else if (upscaler_ == Upscaler::MetalFXSpatial && !plain && EnsureSpatial()) {
       // SMAA at the internal resolution, then the spatial upscale.
       SmaaEncode(low, spatial_in_);
       __unsafe_unretained id<MTLTexture> in = spatial_in_, out = spatial_out_ ? spatial_out_ : back;
