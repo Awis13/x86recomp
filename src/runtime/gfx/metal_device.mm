@@ -630,8 +630,12 @@ class MetalDevice final : public Device {
       if (blur_strength_ > 0) {
         const bool scene = upscaler_ != Upscaler::Off && upscaler_ != Upscaler::Smaa;
         std::fprintf(stderr, "gfx: motion blur %.1f%s\n", blur_strength_, scene ? "" : ": not shown, it needs TAA or MetalFX");
-        if (!scene) blur_strength_ = 0;
-        else NoteSceneMoverDevice(this, true);
+        if (scene) {
+          NoteSceneMoverDevice(this, true);
+          BlurPipelines();
+        } else {
+          blur_strength_ = 0;
+        }
       }
       // RECOMP_OUTPUT_CURVE=bt709|<power>: the curve the finished frame,
       // the HUD with it, goes through to the window (output_curve.h).
@@ -826,6 +830,7 @@ class MetalDevice final : public Device {
     // queued do nothing (shader_jobs_ closed).
     for (dispatch_queue_t q : lanes_) dispatch_sync(q, ^{});
     step("the shader lanes");
+    if (blur_queue_) dispatch_sync(blur_queue_, ^{});
     // What was added to the pipeline archive saved, waited for 2 s at most.
     if (archive_) archive_->Close(2.0);
     step("the pipeline archive");
@@ -5928,11 +5933,40 @@ void main() {
     p.movers = float(n);
   }
 
+  // The motion blur's pipelines, made beside the game while it loads: the
+  // compile takes some 0.4 s, which would stop the first frame that moves.
+  void BlurPipelines() {
+    blur_queue_ = dispatch_queue_create("motion blur", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(blur_queue_, ^{
+      if (closing_) return;
+      NSError* err = nil;
+      id<MTLLibrary> lib = [dev_ newLibraryWithSource:@(kMotionBlurMsl) options:nil error:&err];
+      bool all = lib != nil;
+      for (int i = 0; i < kBlurPipes && all; i++) {
+        MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@(kBlurFunctions[i][0])];
+        pd.fragmentFunction = [lib newFunctionWithName:@(kBlurFunctions[i][1])];
+        // (The back buffer's: ResetSwapChain.)
+        pd.colorAttachments[0].pixelFormat = i + 1 == kBlurPipes ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA16Float;
+        blur_pipe_[i] = [dev_ newRenderPipelineStateWithDescriptor:pd error:&err];
+        all = blur_pipe_[i] != nil;
+      }
+      for (int i = 0; i < kBlurKernels && all; i++) {
+        blur_kernel_[i] = [dev_ newComputePipelineStateWithFunction:[lib newFunctionWithName:@(kBlurKernelNames[i])]
+                                                              error:&err];
+        all = blur_kernel_[i] != nil;
+      }
+      if (!all) WarnF("gfx: motion blur: %s: not shown\n", err ? err.localizedDescription.UTF8String : "no pipeline");
+      blur_ready_ = all;
+    });
+  }
+
   // Motion blur (motion_blur.h) on the finished scene in the back buffer,
-  // before the HUD, from a copy of it: only in the frames where the camera or
-  // something in the scene moved.
+  // before the HUD: only in the frames where the camera or something in the
+  // scene moved. It is drawn into a texture like the back buffer, and the two
+  // then trade places, as at Present: no copy of the scene.
   void MotionBlur() {
-    if (blur_failed_ || !(blur_strength_ > 0)) return;
+    if (!(blur_strength_ > 0) || !blur_ready_) return;
     const double now = CACurrentMediaTime();
     const double frame = std::clamp(now - blur_time_, 1.0 / 240, 1.0 / 20);
     blur_time_ = now;
@@ -5953,22 +5987,8 @@ void main() {
     moving_ = false;
     BlurMovers(p, movers.data());
     if (!moving_ && !(MotionBlurReach(p) * p.shutter > 0.75f)) return;
-    if (!blur_pipe_[kBlurPipes - 1]) {
-      NSError* err = nil;
-      id<MTLLibrary> lib = [dev_ newLibraryWithSource:@(kMotionBlurMsl) options:nil error:&err];
-      for (int i = 0; i < kBlurPipes && lib; i++) {
-        MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
-        pd.vertexFunction = [lib newFunctionWithName:@(kBlurFunctions[i][0])];
-        pd.fragmentFunction = [lib newFunctionWithName:@(kBlurFunctions[i][1])];
-        pd.colorAttachments[0].pixelFormat = i + 1 == kBlurPipes ? backbuffer_.pixelFormat : MTLPixelFormatRGBA16Float;
-        blur_pipe_[i] = [dev_ newRenderPipelineStateWithDescriptor:pd error:&err];
-        if (!blur_pipe_[i]) break;
-      }
-      if (!blur_pipe_[kBlurPipes - 1]) {
-        blur_failed_ = true;
-        WarnF("gfx: motion blur: %s: not shown\n", err ? err.localizedDescription.UTF8String : "no pipeline");
-        return;
-      }
+    if (!blur_drawn_) {
+      blur_drawn_ = true;
       std::fprintf(stderr, "gfx: motion blur drawn (camera planes %.2f to %.0f m)\n", n, f);
     }
     if (moving_ && !blur_said_) {
@@ -5977,9 +5997,10 @@ void main() {
                    movers_.size());
     }
     const NSUInteger w = backbuffer_.width, h = backbuffer_.height, tile = NSUInteger(p.tile);
-    if (!blur_tex_[0] || blur_tex_[0].width != w || blur_tex_[0].height != h) {
-      // The scene's copy, the motion at half its size, the tiles and those
-      // with their neighbours.
+    if (!blur_tex_[0] || blur_tex_[0].width != w || blur_tex_[0].height != h ||
+        blur_tex_[0].usage != backbuffer_.usage) {
+      // The next back buffer, the motion at half its size, the tiles and
+      // those with their neighbours.
       const NSUInteger wide[4] = {w, (w + 1) / 2, (w + tile - 1) / tile, (w + tile - 1) / tile};
       const NSUInteger high[4] = {h, (h + 1) / 2, (h + tile - 1) / tile, (h + tile - 1) / tile};
       for (int i = 0; i < 4; i++) {
@@ -5990,7 +6011,9 @@ void main() {
                                         height:high[i]
                                      mipmapped:NO];
         td.storageMode = MTLStorageModePrivate;
-        td.usage = MTLTextureUsageShaderRead | (i ? MTLTextureUsageRenderTarget : 0);
+        td.usage = !i       ? backbuffer_.usage
+                   : i == 1 ? MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget
+                            : MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
         blur_tex_[i] = [dev_ newTextureWithDescriptor:td];
       }
       if (!blur_tex_[0] || !blur_tex_[1] || !blur_tex_[2] || !blur_tex_[3]) {
@@ -5998,17 +6021,13 @@ void main() {
         return;
       }
     }
-    __unsafe_unretained id<MTLTexture> back = backbuffer_, src = blur_tex_[0], move = blur_tex_[1],
+    __unsafe_unretained id<MTLTexture> src = backbuffer_, to = blur_tex_[0], move = blur_tex_[1],
                                        tiles = blur_tex_[2], near = blur_tex_[3], depth = scene_depth_;
     Rec([=, this] {
-      id<MTLBlitCommandEncoder> bl = TimedBlit(cmd_, "motion blur copy");
-      [bl copyFromTexture:back toTexture:src];
-      [bl endEncoding];
-      // (The last one leaves the tiles where nothing moves as they are.)
-      const auto begin = [&](id<MTLTexture> to, int pipe, MTLLoadAction load, const char* name) {
+      const auto begin = [&](id<MTLTexture> on, int pipe, const char* name) {
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
-        rp.colorAttachments[0].texture = to;
-        rp.colorAttachments[0].loadAction = load;
+        rp.colorAttachments[0].texture = on;
+        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;  // (all of it is drawn)
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> e = TimedRender(cmd_, rp, name);
         [e setRenderPipelineState:blur_pipe_[pipe]];
@@ -6016,7 +6035,7 @@ void main() {
         [e setFragmentBytes:&p length:sizeof p atIndex:0];
         return e;
       };
-      id<MTLRenderCommandEncoder> e = begin(move, 0, MTLLoadActionDontCare, "motion blur: motion");
+      id<MTLRenderCommandEncoder> e = begin(move, 0, "motion blur: motion");
       [e setFragmentTexture:depth atIndex:0];
       [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
       if (p.movers > 0) {
@@ -6026,15 +6045,19 @@ void main() {
         [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:NSUInteger(p.movers)];
       }
       [e endEncoding];
-      e = begin(tiles, 2, MTLLoadActionDontCare, "motion blur: tiles");
-      [e setFragmentTexture:move atIndex:0];
-      [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-      [e endEncoding];
-      e = begin(near, 3, MTLLoadActionDontCare, "motion blur: tiles around");
-      [e setFragmentTexture:tiles atIndex:0];
-      [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-      [e endEncoding];
-      e = begin(back, 4, MTLLoadActionLoad, "motion blur");
+      id<MTLComputeCommandEncoder> c = TimedCompute(cmd_, "motion blur: tiles");
+      const MTLSize grid = MTLSizeMake(tiles.width, tiles.height, 1), group = MTLSizeMake(8, 8, 1);
+      [c setBytes:&p length:sizeof p atIndex:0];
+      [c setComputePipelineState:blur_kernel_[0]];
+      [c setTexture:move atIndex:0];
+      [c setTexture:tiles atIndex:1];
+      [c dispatchThreads:grid threadsPerThreadgroup:group];
+      [c setComputePipelineState:blur_kernel_[1]];
+      [c setTexture:tiles atIndex:0];
+      [c setTexture:near atIndex:1];
+      [c dispatchThreads:grid threadsPerThreadgroup:group];
+      [c endEncoding];
+      e = begin(to, 2, "motion blur");
       [e setVertexTexture:near atIndex:0];
       [e setFragmentTexture:src atIndex:0];
       [e setFragmentTexture:move atIndex:1];
@@ -6045,6 +6068,7 @@ void main() {
           instanceCount:near.width * near.height];
       [e endEncoding];
     });
+    std::swap(backbuffer_, blur_tex_[0]);
   }
 
   // The composite is done (at the internal resolution): upscaled into the
@@ -6206,7 +6230,8 @@ void main() {
     FogOver();
     if (hdr_.on) {
       hdr_snap_ = true;
-      Rec([=, this] { HdrSnapshot(back); });
+      __unsafe_unretained id<MTLTexture> done = backbuffer_;  // (MotionBlur's, where it drew)
+      Rec([=, this] { HdrSnapshot(done); });
     }
     BindTarget();  // the back buffer itself now
   }
@@ -9944,10 +9969,14 @@ void main() {
   float sharpness_ = 0.5f;  // RECOMP_SHARPNESS
   float blur_strength_ = 0;                       // RECOMP_MOTION_BLUR
   double blur_time_ = 0, blur_frame_ = 1.0 / 60;  // the last MotionBlur, and a frame's length, smoothed
-  bool blur_failed_ = false, blur_said_ = false, moving_ = false;  // moving_: BlurMovers found one
+  bool blur_drawn_ = false, blur_said_ = false;   // told once, each
+  bool moving_ = false;                           // BlurMovers found one
   std::vector<SceneMover> movers_;                                  // SetSceneMovers
+  dispatch_queue_t blur_queue_ = nil;              // BlurPipelines, which sets these two and then blur_ready_
   id<MTLRenderPipelineState> blur_pipe_[kBlurPipes] = {};
-  id<MTLTexture> blur_tex_[4] = {};  // its copy of the scene, the motion, the tiles, those with their neighbours
+  id<MTLComputePipelineState> blur_kernel_[kBlurKernels] = {};
+  std::atomic<bool> blur_ready_{false};
+  id<MTLTexture> blur_tex_[4] = {};  // the next back buffer, the motion, the tiles, those with their neighbours
   OutputCurve output_curve_;  // RECOMP_OUTPUT_CURVE
   DepthClearOptions depth_clear_;  // RECOMP_SKIP_CLEARED_DEPTH_COPY, RECOMP_DEPTH_ONLY_CLEAR
   AutoHdr hdr_;               // RECOMP_HDR

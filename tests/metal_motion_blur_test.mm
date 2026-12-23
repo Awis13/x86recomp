@@ -36,6 +36,7 @@ struct Gpu {
   id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
   id<MTLCommandQueue> q = [dev newCommandQueue];
   id<MTLRenderPipelineState> pipe[kBlurPipes] = {};
+  id<MTLComputePipelineState> kernel[kBlurKernels] = {};
   double ms = 0;
 
   bool Make() {
@@ -50,6 +51,10 @@ struct Gpu {
       pipe[i] = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
       if (!pipe[i]) return std::fprintf(stderr, "%s\n", err.localizedDescription.UTF8String), false;
     }
+    for (int i = 0; i < kBlurKernels; i++) {
+      kernel[i] = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@(kBlurKernelNames[i])] error:&err];
+      if (!kernel[i]) return std::fprintf(stderr, "%s\n", err.localizedDescription.UTF8String), false;
+    }
     return true;
   }
 
@@ -63,27 +68,28 @@ struct Gpu {
     const NSUInteger t = NSUInteger(p.tile);
     auto tex = [&](MTLPixelFormat pf, NSUInteger tw, NSUInteger th, bool drawn) {
       MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:tw height:th mipmapped:NO];
-      td.usage = MTLTextureUsageShaderRead | (drawn ? MTLTextureUsageRenderTarget : 0);
+      td.usage = MTLTextureUsageShaderRead | (drawn                             ? MTLTextureUsageRenderTarget
+                                              : pf == MTLPixelFormatRGBA16Float ? MTLTextureUsageShaderWrite
+                                                                                : 0);
       td.storageMode = MTLStorageModeShared;
       return [dev newTextureWithDescriptor:td];
     };
     id<MTLTexture> src = tex(MTLPixelFormatBGRA8Unorm, w, h, false), depth = tex(MTLPixelFormatDepth32Float, w, h, false);
     id<MTLTexture> move = tex(MTLPixelFormatRGBA16Float, (w + 1) / 2, (h + 1) / 2, true);
-    id<MTLTexture> tiles = tex(MTLPixelFormatRGBA16Float, (w + t - 1) / t, (h + t - 1) / t, true);
-    id<MTLTexture> near = tex(MTLPixelFormatRGBA16Float, (w + t - 1) / t, (h + t - 1) / t, true);
+    id<MTLTexture> tiles = tex(MTLPixelFormatRGBA16Float, (w + t - 1) / t, (h + t - 1) / t, false);
+    id<MTLTexture> near = tex(MTLPixelFormatRGBA16Float, (w + t - 1) / t, (h + t - 1) / t, false);
     id<MTLTexture> back = tex(MTLPixelFormatBGRA8Unorm, w, h, true);
     std::vector<float> d(metres.size());
     for (size_t i = 0; i < d.size(); i++) d[i] = StoredDepth(metres[i], kN, kF, p.reversed != 0);
     const MTLRegion all = MTLRegionMake2D(0, 0, w, h);
     [src replaceRegion:all mipmapLevel:0 withBytes:in.data() bytesPerRow:w * 4];
-    [back replaceRegion:all mipmapLevel:0 withBytes:in.data() bytesPerRow:w * 4];
     [depth replaceRegion:all mipmapLevel:0 withBytes:d.data() bytesPerRow:w * 4];
     for (int turn = 0; turn < (w > 1000 ? 20 : 1); turn++) {  // (the clock comes up first)
       id<MTLCommandBuffer> cb = [q commandBuffer];
       const auto begin = [&](id<MTLTexture> to, int i, id<MTLTexture> from) {
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = to;
-        rp.colorAttachments[0].loadAction = i + 1 == kBlurPipes ? MTLLoadActionLoad : MTLLoadActionDontCare;
+        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
         [e setRenderPipelineState:pipe[i]];
@@ -101,13 +107,16 @@ struct Gpu {
         [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:NSUInteger(p.movers)];
       }
       [e endEncoding];
-      e = begin(tiles, 2, move);
-      [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-      [e endEncoding];
-      e = begin(near, 3, tiles);
-      [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-      [e endEncoding];
-      e = begin(back, 4, src);
+      id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+      [c setBytes:&p length:sizeof p atIndex:0];
+      for (int i = 0; i < kBlurKernels; i++) {
+        [c setComputePipelineState:kernel[i]];
+        [c setTexture:i ? tiles : move atIndex:0];
+        [c setTexture:i ? near : tiles atIndex:1];
+        [c dispatchThreads:MTLSizeMake(tiles.width, tiles.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+      }
+      [c endEncoding];
+      e = begin(back, 2, src);
       [e setVertexTexture:near atIndex:0];
       [e setFragmentTexture:move atIndex:1];
       [e setFragmentTexture:depth atIndex:2];

@@ -19,11 +19,12 @@
 //                 mover's box (SceneMover, device.h: a vehicle) with the
 //                 mover's own motion, or none in a `still` one (the player,
 //                 the car being driven), while the road beside it streaks;
-//   blur_tile_fs  the longest motion in each tile, how much it varies and how
+//   blur_tile_cs  the longest motion in each tile, how much it varies and how
 //                 near the nearest of it is;
-//   blur_near_fs  the same with the tiles around it;
-//   blur_fs       only the tiles where something moves: the scene along each
-//                 pixel's own motion, then what is in front of it and moves
+//   blur_near_cs  the same with the tiles around it;
+//   blur_fs       from the finished scene into a texture that takes its place:
+//                 as it was in the tiles where nothing moves, elsewhere the
+//                 scene along each pixel's own motion, then what is in front of it and moves
 //                 across it (so a passing car's edge is as soft as the rest
 //                 of it). What stands still on the screen gives no ghost
 //                 beside it. Where everything around moves alike, or nothing
@@ -143,14 +144,12 @@ inline float MotionBlurReach(const MotionBlurParams& p) {
   return most;
 }
 
-// The passes' functions, in the order they are drawn; blur_box is drawn over
-// blur_move, in the same pass.
-inline constexpr int kBlurPipes = 5;
-inline constexpr const char* kBlurFunctions[kBlurPipes][2] = {{"blur_vs", "blur_move_fs"},
-                                                              {"blur_box_vs", "blur_box_fs"},
-                                                              {"blur_vs", "blur_tile_fs"},
-                                                              {"blur_vs", "blur_near_fs"},
-                                                              {"blur_tile_vs", "blur_fs"}};
+// The drawn passes' functions; blur_box is drawn over blur_move, in the same
+// pass. Between them and the blur: the two on the tiles, in one encoder.
+inline constexpr int kBlurPipes = 3, kBlurKernels = 2;
+inline constexpr const char* kBlurFunctions[kBlurPipes][2] = {
+    {"blur_vs", "blur_move_fs"}, {"blur_box_vs", "blur_box_fs"}, {"blur_tile_vs", "blur_fs"}};
+inline constexpr const char* kBlurKernelNames[kBlurKernels] = {"blur_tile_cs", "blur_near_cs"};
 
 // A library of its own: only made when the blur is on.
 inline constexpr const char kMotionBlurMsl[] = R"(
@@ -226,15 +225,14 @@ fragment half4 blur_box_fs(BoxOut in [[stage_in]], depth2d<float> depth [[textur
   return moved(at, b.m * at, p);
 }
 
-fragment half4 blur_tile_fs(BlurOut in [[stage_in]], texture2d<half> move [[texture(0)]],
-                            constant MotionBlurParams& p [[buffer(0)]]) {
+kernel void blur_tile_cs(uint2 g [[thread_position_in_grid]], texture2d<half> move [[texture(0)]],
+                         texture2d<half, access::write> out [[texture(1)]], constant MotionBlurParams& p [[buffer(0)]]) {
   const uint n = uint(p.tile) / 2;
-  const uint2 end = uint2(move.get_width(), move.get_height()) - 1, from = uint2(in.pos.xy) * n;
+  const uint2 end = uint2(move.get_width(), move.get_height()) - 1, from = g * n;
   half2 v = 0.0, lo = HALF_MAX, hi = -HALF_MAX;
   half nearest = HALF_MAX;
   for (uint y = 0; y < n; y++)
-    for (uint x = y & 1; x < n; x += 2) {
-      // (Every other pixel, the odd rows a step to the side.)
+    for (uint x = y & 1; x < n; x += 2) {  // every other pixel, the odd rows a step to the side
       const half3 at = move.read(min(from + uint2(x, y), end)).xyz;
       const half2 o = at.xy;
       if (dot(o, o) > dot(v, v)) v = o;
@@ -242,11 +240,12 @@ fragment half4 blur_tile_fs(BlurOut in [[stage_in]], texture2d<half> move [[text
       hi = max(hi, o);
       nearest = min(nearest, at.z);
     }
-  return half4(v, length(hi - lo), nearest);
+  out.write(half4(v, length(hi - lo), nearest), g);
 }
 
-fragment half4 blur_near_fs(BlurOut in [[stage_in]], texture2d<half> tiles [[texture(0)]]) {
-  const int2 tile = int2(in.pos.xy), last = int2(tiles.get_width(), tiles.get_height()) - 1;
+kernel void blur_near_cs(uint2 g [[thread_position_in_grid]], texture2d<half> tiles [[texture(0)]],
+                         texture2d<half, access::write> out [[texture(1)]]) {
+  const int2 tile = int2(g), last = int2(tiles.get_width(), tiles.get_height()) - 1;
   half4 t[9];
   half2 far = 0.0;
   half nearest = HALF_MAX;
@@ -257,19 +256,19 @@ fragment half4 blur_near_fs(BlurOut in [[stage_in]], texture2d<half> tiles [[tex
   }
   half varies = 0.0;
   for (int i = 0; i < 9; i++) varies = max(varies, length(t[i].xy - far) + t[i].z);
-  return half4(far, varies, nearest);
+  out.write(half4(far, varies, nearest), g);
 }
 
 struct TileOut { float4 pos [[position]]; float4 near [[flat]]; };
 
-// A square for each tile, none where nothing around it moves.
+// A square for each tile.
 vertex TileOut blur_tile_vs(uint vid [[vertex_id]], uint i [[instance_id]], texture2d<float> near [[texture(0)]],
                             constant MotionBlurParams& p [[buffer(0)]]) {
   const uint2 tile = uint2(i % near.get_width(), i / near.get_width());
   TileOut o;
   o.near = near.read(tile);
   const float2 at = min((float2(tile) + float2(vid & 1, vid >> 1)) * p.tile / p.size, 1.0);
-  o.pos = length(o.near.xy) < 0.75 ? float4(-2.0, -2.0, 0.0, 1.0) : float4(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, 0.0, 1.0);
+  o.pos = float4(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, 0.0, 1.0);
   return o;
 }
 
@@ -291,6 +290,7 @@ fragment half4 blur_fs(TileOut in [[stage_in]], texture2d<half> scene [[texture(
   constexpr sampler exact(filter::nearest, address::clamp_to_edge);
   const float2 uv = in.pos.xy / p.size, far = in.near.xy;
   const half4 here = scene.read(uint2(in.pos.xy));
+  if (length_squared(far) < 0.75 * 0.75) return here;
   const float turn = grain(in.pos.xy);
   if (in.near.z < 1.0) return half4(along(scene, uv, move.sample(smooth, uv).xy, turn, here.rgb, p), here.a);
   // Its own motion: of the four around it, the one as far away as it is.
