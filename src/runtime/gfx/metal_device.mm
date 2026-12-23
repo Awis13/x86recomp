@@ -74,6 +74,7 @@
 #include "runtime/gfx/device.h"
 #include "runtime/gfx/flight_recorder.h"
 #include "runtime/gfx/frame_log.h"
+#include "runtime/gfx/frame_pace_options.h"
 #include "runtime/gfx/gpu_timer.h"
 #include "runtime/gfx/matrix4.h"
 #include "runtime/gfx/metal_archive.h"
@@ -550,16 +551,8 @@ class MetalDevice final : public Device {
         WarnF("gfx: Metal HUD %s for the game layer\n", *hud == '1' ? "on" : "off");
       }
 #endif
-      // RECOMP_DRAWABLES=2|3: the layer's queue of drawables. By default:
-      // 3 with vsync (prevents nextDrawable stalls from causing 30 fps drops
-      // under heavy GPU load while PaceState caps in-flight latency), and 2
-      // without vsync (avoids macOS WindowServer 60 fps throttling).
-      if (const char* e = std::getenv("RECOMP_DRAWABLES")) {
-        layer_.maximumDrawableCount = std::clamp(std::atoi(e), 2, 3);
-        explicit_drawables_ = true;
-      } else {
-        layer_.maximumDrawableCount = 3;
-      }
+      pace_opts_ = FramePaceOptions::FromEnv(kSlots);
+      layer_.maximumDrawableCount = NSUInteger(pace_opts_.drawables);
       // Constant buffers' offset alignment: 256 bytes on Mac GPUs, less on
       // Apple's.
       uniform_align_ = [dev_ supportsFamily:MTLGPUFamilyApple1] ? 16 : 256;
@@ -576,24 +569,6 @@ class MetalDevice final : public Device {
         const char* hidden = std::getenv("GTAIV_HIDDEN");
         if (e && *e == '1' && !(hidden && *hidden == '1')) StartDisplayLink();
       }
-      // RECOMP_PACE_PRESENT=0|1 (unset: auto — paces on display presentation
-      // when vsync is active, and on GPU completion when vsync is off so
-      // uncapped frame rates stay unrestricted).
-      if (const char* pp = std::getenv("RECOMP_PACE_PRESENT"))
-        pace_present_mode_ = (*pp == '1') ? 1 : 0;
-      // RECOMP_FRAMES_IN_FLIGHT=1..kSlots: how many frames may be in flight
-      // ahead of completion/presentation (2 by default for low latency while
-      // sustaining full refresh under macOS WindowServer compositing).
-      in_flight_ = 2;
-      if (const char* e = std::getenv("RECOMP_FRAMES_IN_FLIGHT")) {
-        in_flight_ = std::clamp(std::atoi(e), 1, int(kSlots));
-        explicit_in_flight_ = true;
-      }
-      // RECOMP_LOW_LATENCY=0|1 (default 1): waits for the next frame slot at
-      // the end of Present() before the game samples the next frame's input,
-      // and adds an adaptive just-in-time start delay under vsync.
-      if (const char* ll = std::getenv("RECOMP_LOW_LATENCY"))
-        low_latency_ = (*ll != '0');
       // One arena chunk per frame slot, made ahead: a slot's first frame
       // takes one, and EndFrame makes another for a slot that fills past 3/4
       // (a chunk a device makes is resident for its lifetime).
@@ -1194,7 +1169,7 @@ class MetalDevice final : public Device {
 #if TARGET_OS_OSX
       Rec([this, vsync] {
         layer_.displaySyncEnabled = vsync;
-        if (!explicit_drawables_) layer_.maximumDrawableCount = vsync ? 3 : 2;
+        layer_.maximumDrawableCount = NSUInteger(pace_opts_.DrawablesFor(vsync));
       });
 #endif
       vsync_ = vsync;
@@ -1730,7 +1705,7 @@ class MetalDevice final : public Device {
       submitted_serial = serial_;
       vsync_now = vsync_;
       EndFrame();
-      pace_after = low_latency_ && !sync_;
+      pace_after = pace_opts_.low_latency && !sync_;
     }
     if (pace_after) PaceAfterPresent(submitted_serial, vsync_now);
   }
@@ -9048,16 +9023,18 @@ void main() {
     }
     if (layer_.drawableSize.width != pw || layer_.drawableSize.height != ph)
       layer_.drawableSize = CGSizeMake(pw, ph);
-    // Commit the scene's uploads and draws BEFORE blocking on nextDrawable so
-    // the GPU starts rendering immediately instead of waiting for VBlank.
-    if (upload_blit_) [upload_blit_ endEncoding];
-    upload_blit_ = nil;
-    if (upload_cb_) {
-      [upload_cb_ commit];
-      split_upload_cb_ = upload_cb_;
-      upload_cb_ = nil;
-    }
-    if (cmd_) {
+    // RECOMP_LOW_LATENCY: the frame's uploads and draws are committed before
+    // the wait for a drawable, so that the GPU starts on them now and not at
+    // the next refresh; the picture goes to the window in a second command
+    // buffer.
+    if (pace_opts_.low_latency) {
+      if (upload_blit_) [upload_blit_ endEncoding];
+      upload_blit_ = nil;
+      if (upload_cb_) {
+        [upload_cb_ commit];
+        split_upload_cb_ = upload_cb_;
+        upload_cb_ = nil;
+      }
       [cmd_ commit];
       split_render_cb_ = cmd_;
       cmd_ = [queue_ commandBuffer];
@@ -9150,13 +9127,17 @@ void main() {
       st->shown.push_back(t);
       if (t_present > 0 && t > t_present) st->latency.push_back((t - t_present) * 1e3);
     }];
-    // On high-refresh VRR displays (ProMotion >= 90 Hz) with vsync, ask for
-    // 0.9 of the fastest refresh period so each frame presents as soon as
-    // ready without risking a VBlank skip from display-clock drift. On fixed
-    // 60 Hz displays, displaySyncEnabled already paces cleanly to VBlank.
+    // With vsync, shown no sooner than one refresh of the fastest rate
+    // after the last: a variable-refresh display (ProMotion, Adaptive-Sync
+    // set to Variable) then shows each frame when it is ready instead of
+    // on a fixed 120 Hz grid (an 85 fps game shown 8.3 or 16.7 ms apart).
+    // RECOMP_LOW_LATENCY: a tenth sooner there, so that a frame ready in
+    // time does not miss a refresh by the clocks' drift, and not at all on a
+    // fixed 60 Hz display, which vsync alone paces.
     const double min_dur = MinFrameDuration();
-    if (vsync_ && !link_on_ && min_dur < 0.012)
-      [cmd_ presentDrawable:drawable afterMinimumDuration:min_dur * 0.9];
+    const bool after_min = vsync_ && !link_on_ && (!pace_opts_.low_latency || min_dur < 0.012);
+    if (after_min)
+      [cmd_ presentDrawable:drawable afterMinimumDuration:pace_opts_.low_latency ? min_dur * 0.9 : min_dur];
     else
       [cmd_ presentDrawable:drawable];
     NotePresentation({bw, bh, pw, ph, r});
@@ -10193,20 +10174,17 @@ void main() {
     std::vector<double> latency;  // ms from the game's Present to the display
   };
 
-  bool UseDisplayPace(bool vsync_now) const {
-    if (link_on_) return false;
-    if (pace_present_mode_ == 0) return false;
-    if (pace_present_mode_ == 1) return true;
-    return vsync_now;
-  }
+  bool UseDisplayPace(bool vsync_now) const { return !link_on_ && pace_opts_.PacesOnDisplay(vsync_now); }
 
+  // Until frame `next_serial` has a slot: the frame in_flight before it is
+  // done on the GPU (never more than kSlots back, whose arena it takes) and,
+  // where frames are paced on the display, shown.
   void WaitForFrameSlot(uint64_t next_serial, bool vsync_now) {
-    const uint64_t need_arena = next_serial > uint64_t(kSlots) ? next_serial - uint64_t(kSlots) : 0;
-    const uint64_t need_gpu_pace = next_serial > uint64_t(in_flight_) ? next_serial - uint64_t(in_flight_) : 0;
-    if (need_arena == 0 && need_gpu_pace == 0) return;
-    const uint64_t need_gpu = std::max(need_arena, need_gpu_pace);
+    const int in_flight = pace_opts_.in_flight;
+    if (next_serial <= uint64_t(in_flight)) return;
+    const uint64_t need_gpu = next_serial - uint64_t(in_flight);
     const bool disp_pace = UseDisplayPace(vsync_now);
-    const double min_period = MinFrameDuration();
+    const double min_period = disp_pace ? MinFrameDuration() : 0.0;
     std::unique_lock<std::mutex> l(pace_->mu);
     pace_->cv.wait(l, [&] { return pace_->closed || pace_->gpu_done >= need_gpu; });
     if (disp_pace && !pace_->closed) {
@@ -10215,7 +10193,8 @@ void main() {
       // CPU and GPU overlap cleanly and never drop from 60 to 30 fps.
       const double period = (pace_->refresh_s >= 0.0035 && pace_->refresh_s <= 0.025) ? pace_->refresh_s : min_period;
       if (pace_->PeakWork() > period * 0.80) pace_->heavy_cooldown = std::max(pace_->heavy_cooldown, 30);
-      const int disp_depth = (pace_->heavy_cooldown > 0 && in_flight_ < 3 && !explicit_in_flight_) ? 3 : in_flight_;
+      const int disp_depth =
+          pace_->heavy_cooldown > 0 && in_flight < 3 && !pace_opts_.explicit_in_flight ? 3 : in_flight;
       const uint64_t need_disp = next_serial > uint64_t(disp_depth) ? next_serial - uint64_t(disp_depth) : 0;
       if (need_disp > 0 && pace_->disp_done < need_disp) {
         // Bounded wait on display presentation so minimizing/occluding the
@@ -10270,11 +10249,7 @@ void main() {
     }
   }
 
-  int pace_present_mode_ = -1;  // -1 auto (on with vsync), 0 off, 1 forced on
-  int in_flight_ = 2;           // RECOMP_FRAMES_IN_FLIGHT (default 2)
-  bool explicit_in_flight_ = false;
-  bool explicit_drawables_ = false;
-  bool low_latency_ = true;     // RECOMP_LOW_LATENCY (default 1)
+  FramePaceOptions pace_opts_;
   bool frame_drawable_ = false; // encoding thread: this frame showed a drawable
   id<MTLCommandBuffer> split_upload_cb_ = nil;  // encoding thread: committed before nextDrawable
   id<MTLCommandBuffer> split_render_cb_ = nil;  // encoding thread: committed before nextDrawable

@@ -164,6 +164,14 @@ target_compile_features(pacing_test PRIVATE cxx_std_20)
 add_test(NAME pacing COMMAND pacing_test)
 set_tests_properties(pacing PROPERTIES RUN_SERIAL TRUE)
 
+# frame_pace_options_test: the Metal device's frame pacing options
+# (runtime/gfx/frame_pace_options.h): as before without RECOMP_LOW_LATENCY=1;
+# portable.
+add_executable(frame_pace_options_test frame_pace_options_test.cpp)
+target_include_directories(frame_pace_options_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(frame_pace_options_test PRIVATE cxx_std_20)
+add_test(NAME frame_pace_options COMMAND frame_pace_options_test)
+
 # shader_jobs_test: work done once per key (runtime/gfx/shader_jobs.h,
 # shaders compiled when first drawn): run by whoever asks first, waited
 # for by those who ask while it runs, run ahead on lanes, nothing queued

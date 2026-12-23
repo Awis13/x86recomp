@@ -1331,7 +1331,11 @@ void PumpHostEvents() {
 }
 
 void PumpHostEventsIfStale() {
-  if (!g_sdl_up || !OnMainThread()) return;
+  static const bool on = [] {
+    const char* e = std::getenv("RECOMP_LOW_LATENCY");
+    return e && *e == '1';
+  }();
+  if (!on || !g_sdl_up || !OnMainThread()) return;
   const Uint64 now = SDL_GetTicksNS();
   if (now - g_last_pump_ns < 250000ull) return;
   PumpHostEvents();
