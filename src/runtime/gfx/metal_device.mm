@@ -280,24 +280,10 @@ static_assert(sizeof(SamplerKey) == 12, "no padding");
 
 template <typename K>
 struct BytesHash {
-  size_t operator()(const K& k) const noexcept {
-    static_assert(sizeof(K) % 4 == 0, "expected 4-byte aligned key size");
-    const auto* p = reinterpret_cast<const uint8_t*>(&k);
-    uint64_t h = 0x9E3779B97F4A7C15ull ^ sizeof(K);
-    size_t i = 0;
-    for (; i + 8 <= sizeof(K); i += 8) {
-      uint64_t w;
-      std::memcpy(&w, p + i, 8);
-      h ^= w + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
-      h *= 0xBF58476D1CE4E5B9ull;
-    }
-    if (i + 4 <= sizeof(K)) {
-      uint32_t w;
-      std::memcpy(&w, p + i, 4);
-      h ^= uint64_t(w) + 0x9E3779B97F4A7C15ull;
-      h *= 0x94D049BB133111EBull;
-    }
-    h ^= h >> 31;
+  size_t operator()(const K& k) const {
+    uint64_t h = 0xCBF29CE484222325ull;
+    const auto* b = reinterpret_cast<const uint8_t*>(&k);
+    for (size_t i = 0; i < sizeof k; i++) h = (h ^ b[i]) * 0x100000001B3ull;
     return size_t(h);
   }
 };
@@ -2296,7 +2282,6 @@ class MetalDevice final : public Device {
     min_aniso_ = std::clamp(level, 0, 16);
     for (auto& [k, smp] : samplers_) Keep(smp);
     samplers_.clear();
-    for (SamplerCacheEntry& e : sampler_cache_) e.val = nil;
     for (SlotSampler& c : slot_sampler_) c = {};
     if (min_aniso_ > 1) std::fprintf(stderr, "gfx: anisotropic filtering %dx\n", min_aniso_);
   }
@@ -2875,8 +2860,6 @@ class MetalDevice final : public Device {
     }
     Rec([this, sid] {
       last_pipe_ = nil;
-      for (PipeCacheEntry& e : pipe_cache_)
-        if (e.val && (e.key.vs == sid || e.key.ps == sid)) e.val = nil;
       for (auto p = pipelines_.begin(); p != pipelines_.end();) {
         // Work encoded so far holds what it uses: erased at once here.
         if (p->first.vs == sid || p->first.ps == sid)
@@ -8003,14 +7986,8 @@ void main() {
   }
 
   id<MTLRenderPipelineState> Pipeline(const PipeKey& k) {
-    const size_t slot = BytesHash<PipeKey>{}(k) & (kPipeCacheSize - 1);
-    PipeCacheEntry& ce = pipe_cache_[slot];
-    if (ce.val && ce.key == k) return ce.val;
     auto it = pipelines_.find(k);
-    if (it != pipelines_.end()) {
-      ce = {k, it->second};
-      return it->second;
-    }
+    if (it != pipelines_.end()) return it->second;
     {
       // Built ahead from an earlier run's recipe (PrebuildFor)?
       std::lock_guard<std::mutex> l(prebuilt_mu_);
@@ -8553,44 +8530,37 @@ void main() {
       }
       return;
     }
-    const size_t dslot = BytesHash<DepthKey>{}(k) & (kDepthCacheSize - 1);
-    DepthCacheEntry& dce = depth_cache_[dslot];
-    id<MTLDepthStencilState> found = (dce.val && dce.key == k) ? dce.val : nil;
-    if (!found) {
-      auto it = depth_states_.find(k);
-      if (it == depth_states_.end()) {
-        MTLDepthStencilDescriptor* dd = [MTLDepthStencilDescriptor new];
-        dd.depthCompareFunction = k.test ? MTLCompareFunction(k.func) : MTLCompareFunctionAlways;
-        dd.depthWriteEnabled = k.write != 0;
-        if (k.stencil) {
-          MTLStencilDescriptor* f = [MTLStencilDescriptor new];
-          f.stencilFailureOperation = MTLStencilOperation(k.fail);
-          f.depthFailureOperation = MTLStencilOperation(k.zfail);
-          f.depthStencilPassOperation = MTLStencilOperation(k.pass);
-          f.stencilCompareFunction = MTLCompareFunction(k.sfunc);
-          f.readMask = k.read;
-          f.writeMask = k.wmask;
-          MTLStencilDescriptor* b = [MTLStencilDescriptor new];
-          b.stencilFailureOperation = MTLStencilOperation(k.bfail);
-          b.depthFailureOperation = MTLStencilOperation(k.bzfail);
-          b.depthStencilPassOperation = MTLStencilOperation(k.bpass);
-          b.stencilCompareFunction = MTLCompareFunction(k.bfunc);
-          b.readMask = k.read;
-          b.writeMask = k.wmask;
-          dd.frontFaceStencil = f;
-          dd.backFaceStencil = b;
-        }
-        it = depth_states_.emplace(k, [dev_ newDepthStencilStateWithDescriptor:dd]).first;
+    auto it = depth_states_.find(k);
+    if (it == depth_states_.end()) {
+      MTLDepthStencilDescriptor* dd = [MTLDepthStencilDescriptor new];
+      dd.depthCompareFunction = k.test ? MTLCompareFunction(k.func) : MTLCompareFunctionAlways;
+      dd.depthWriteEnabled = k.write != 0;
+      if (k.stencil) {
+        MTLStencilDescriptor* f = [MTLStencilDescriptor new];
+        f.stencilFailureOperation = MTLStencilOperation(k.fail);
+        f.depthFailureOperation = MTLStencilOperation(k.zfail);
+        f.depthStencilPassOperation = MTLStencilOperation(k.pass);
+        f.stencilCompareFunction = MTLCompareFunction(k.sfunc);
+        f.readMask = k.read;
+        f.writeMask = k.wmask;
+        MTLStencilDescriptor* b = [MTLStencilDescriptor new];
+        b.stencilFailureOperation = MTLStencilOperation(k.bfail);
+        b.depthFailureOperation = MTLStencilOperation(k.bzfail);
+        b.depthStencilPassOperation = MTLStencilOperation(k.bpass);
+        b.stencilCompareFunction = MTLCompareFunction(k.bfunc);
+        b.readMask = k.read;
+        b.writeMask = k.wmask;
+        dd.frontFaceStencil = f;
+        dd.backFaceStencil = b;
       }
-      found = it->second;
-      dce = {k, found};
+      it = depth_states_.emplace(k, [dev_ newDepthStencilStateWithDescriptor:dd]).first;
     }
-    last_depth_ = found;
+    last_depth_ = it->second;
     last_depth_key_ = k;
-    if ((__bridge void*)found == bound_.ds) return;
-    __unsafe_unretained id<MTLDepthStencilState> ds = found;
+    if ((__bridge void*)it->second == bound_.ds) return;
+    __unsafe_unretained id<MTLDepthStencilState> ds = it->second;
     Rec([this, ds] { [enc_ setDepthStencilState:ds]; });
-    bound_.ds = (__bridge void*)found;
+    bound_.ds = (__bridge void*)it->second;
   }
 
   void Raster(MTLCullMode cull, MTLTriangleFillMode fill, float bias, float slope) {
@@ -8759,14 +8729,8 @@ void main() {
   }
 
   id<MTLSamplerState> Sampler(const SamplerKey& k) {
-    const size_t sslot = BytesHash<SamplerKey>{}(k) & (kSamplerCacheSize - 1);
-    SamplerCacheEntry& sce = sampler_cache_[sslot];
-    if (sce.val && sce.key == k) return sce.val;
     auto it = samplers_.find(k);
-    if (it != samplers_.end()) {
-      sce = {k, it->second};
-      return it->second;
-    }
+    if (it != samplers_.end()) return it->second;
     MTLSamplerDescriptor* sd = [MTLSamplerDescriptor new];
     sd.minFilter = k.min ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
     sd.magFilter = k.mag ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
@@ -8785,7 +8749,6 @@ void main() {
     sd.maxAnisotropy = NSUInteger(std::max(aniso, 1));
     id<MTLSamplerState> s = [dev_ newSamplerStateWithDescriptor:sd];
     samplers_[k] = s;
-    sce = {k, s};
     return s;
   }
 
@@ -10234,30 +10197,12 @@ void main() {
   std::array<ColorTarget, 3> current_extra_{};
   DepthId current_depth_ = 0;
   std::unordered_map<PipeKey, id<MTLRenderPipelineState>, BytesHash<PipeKey>> pipelines_;
-  static constexpr size_t kPipeCacheSize = 64;
-  struct PipeCacheEntry {
-    PipeKey key{};
-    __unsafe_unretained id<MTLRenderPipelineState> val = nil;
-  };
-  PipeCacheEntry pipe_cache_[kPipeCacheSize] = {};
   id<MTLRenderPipelineState> last_pipe_ = nil;  // Pipeline(last_pipe_key_)
   PipeKey last_pipe_key_{};
   id<MTLDepthStencilState> last_depth_ = nil;
   DepthKey last_depth_key_{};
   std::unordered_map<DepthKey, id<MTLDepthStencilState>, BytesHash<DepthKey>> depth_states_;
-  static constexpr size_t kDepthCacheSize = 32;
-  struct DepthCacheEntry {
-    DepthKey key{};
-    __unsafe_unretained id<MTLDepthStencilState> val = nil;
-  };
-  DepthCacheEntry depth_cache_[kDepthCacheSize] = {};
   std::unordered_map<SamplerKey, id<MTLSamplerState>, BytesHash<SamplerKey>> samplers_;
-  static constexpr size_t kSamplerCacheSize = 32;
-  struct SamplerCacheEntry {
-    SamplerKey key{};
-    __unsafe_unretained id<MTLSamplerState> val = nil;
-  };
-  SamplerCacheEntry sampler_cache_[kSamplerCacheSize] = {};
 
   // D3D state.
   std::array<uint32_t, 256> rs_{};
