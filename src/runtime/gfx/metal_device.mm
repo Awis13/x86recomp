@@ -1719,7 +1719,7 @@ class MetalDevice final : public Device {
       // Present are undefined) instead of a full-size copy.
       __unsafe_unretained id<MTLTexture> shown = smaa ? front : back;
       // (Where no composite dimmed the scene before the HUD.)
-      if (!dimmed_) Dim(shown, true);
+      if (!dimmed_) Dim(shown, true, PresentDimNow());
       dimmed_ = false;
       // Captured after FirstScene(), for the toast: the encode thread runs
       // later, when a later frame may already have set first_scene_.
@@ -5922,7 +5922,15 @@ void main() {
                                        back = backbuffer_;
     const int bw = bb_w_, bh = bb_h_;
     const int lw = int(low.width), lh = int(low.height);
-    if (upscaler_ == Upscaler::Smaa) {
+    // Under a port's dimmed frame at its full amount nothing of the scene is
+    // seen sharp: its anti-aliasing and scaling are left out, but for those
+    // that need every frame for their history.
+    const PresentDim dim = PresentDimNow();
+    const bool covered = dim.amount >= 1 && !dim_failed_;
+    if (covered && !fog_frame_ && low != back &&
+        (upscaler_ == Upscaler::Smaa || upscaler_ == Upscaler::MetalFXSpatial) && Dim(back, false, dim, low)) {
+      dimmed_ = true;
+    } else if (upscaler_ == Upscaler::Smaa) {
       SmaaEncode(low, back);
     } else if (upscaler_ == Upscaler::Taa && scene_depth_ && HaveCamera() && EnsureTaa()) {
       struct {  // taa_cs's TaaParams
@@ -6066,7 +6074,7 @@ void main() {
       });
     }
     FogOver();
-    if (Dim(backbuffer_, false)) dimmed_ = true;
+    if (!dimmed_ && Dim(backbuffer_, false, dim)) dimmed_ = true;
     if (hdr_.on) {
       hdr_snap_ = true;
       Rec([=, this] { HdrSnapshot(back); });
@@ -6076,9 +6084,10 @@ void main() {
 
   // The frame under a port's layers (PresentDim): `on` blurred, paler and
   // darker towards the edges, by the amount asked for now; with `keep`, but
-  // for the ellipse. False, and nothing drawn, with an amount of 0.
-  bool Dim(__unsafe_unretained id<MTLTexture> on, bool keep) {
-    const PresentDim dim = PresentDimNow();
+  // for the ellipse. False, and nothing drawn, with an amount of 0. `from`:
+  // another texture that has the frame, for an amount of 1.
+  bool Dim(__unsafe_unretained id<MTLTexture> on, bool keep, const PresentDim& dim,
+           __unsafe_unretained id<MTLTexture> from = nil) {
     if (!(dim.amount > 0) || dim_failed_ || !on) return false;
     const NSUInteger w = on.width, h = on.height;
     // A third of 1080 lines whatever the frame's size: the same blur.
@@ -6104,7 +6113,8 @@ void main() {
       dim_small_pipe_ = pipe(@"dim_small_fs", MTLPixelFormatBGRA8Unorm, false);
       dim_blur_pipe_ = pipe(@"dim_blur_fs", MTLPixelFormatBGRA8Unorm, false);
       dim_over_pipe_ = pipe(@"dim_over_fs", on.pixelFormat, true);
-      if (!dim_small_pipe_ || !dim_blur_pipe_ || !dim_over_pipe_) {
+      dim_whole_pipe_ = pipe(@"dim_over_fs", on.pixelFormat, false);
+      if (!dim_small_pipe_ || !dim_blur_pipe_ || !dim_over_pipe_ || !dim_whole_pipe_) {
         dim_failed_ = true;
         return false;
       }
@@ -6122,7 +6132,8 @@ void main() {
       }
       if (!dim_tex_[0] || !dim_tex_[1]) return false;
     }
-    __unsafe_unretained id<MTLTexture> a = dim_tex_[0], b = dim_tex_[1];
+    __unsafe_unretained id<MTLTexture> a = dim_tex_[0], b = dim_tex_[1], src = from ? from : on;
+    const bool whole = dim.amount >= 1 && !keep;  // nothing of what is there stays
     Rec([=, this] {
       auto pass = [&](id<MTLTexture> to, id<MTLTexture> from, id<MTLRenderPipelineState> pipe, MTLLoadAction load,
                       const std::array<float, 8>& p) {
@@ -6138,10 +6149,10 @@ void main() {
         [e endEncoding];
       };
       const float tx = 1.0f / float(sw), ty = 1.0f / float(sh);
-      pass(a, on, dim_small_pipe_, MTLLoadActionDontCare, {tx, ty});
+      pass(a, src, dim_small_pipe_, MTLLoadActionDontCare, {tx, ty});
       pass(b, a, dim_blur_pipe_, MTLLoadActionDontCare, {tx, 0, tx, ty});
       pass(a, b, dim_blur_pipe_, MTLLoadActionDontCare, {0, ty, tx, ty});
-      pass(on, a, dim_over_pipe_, MTLLoadActionLoad,
+      pass(on, a, whole ? dim_whole_pipe_ : dim_over_pipe_, whole ? MTLLoadActionDontCare : MTLLoadActionLoad,
            {1.0f / float(w), 1.0f / float(h), std::min(dim.amount, 1.0f), 0, dim.keep_x, dim.keep_y,
             keep ? dim.keep_rx : 0, keep ? dim.keep_ry : 0});
     });
@@ -9932,7 +9943,7 @@ void main() {
   bool hdr_snap_ = false;
   // The frame under a port's layers (Dim), and whether this frame's scene
   // got it before the HUD.
-  id<MTLRenderPipelineState> dim_small_pipe_ = nil, dim_blur_pipe_ = nil, dim_over_pipe_ = nil;
+  id<MTLRenderPipelineState> dim_small_pipe_ = nil, dim_blur_pipe_ = nil, dim_over_pipe_ = nil, dim_whole_pipe_ = nil;
   id<MTLTexture> dim_tex_[2] = {};
   bool dim_failed_ = false, dimmed_ = false;
   int hdr_mode_ = 0;
