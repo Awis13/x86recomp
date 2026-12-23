@@ -41,8 +41,7 @@ int r_hi(uint w) { return int(w) >> 16; }
 vec4 r_fetch(int slot) {
   ivec4 d = r_in[slot];
   if (d.z < 0) return vec4(0.0, 0.0, 0.0, 1.0);
-  int elem = d.w == 0 ? gl_VertexIndex : (d.w == 1 ? gl_InstanceIndex : gl_InstanceIndex / d.w);
-  int b = d.x + elem * d.y;
+  int b = d.x + gl_VertexIndex * d.y;
   uint w = r_word(b);
   switch (d.z) {
     case 0: return vec4(uintBitsToFloat(w), 0.0, 0.0, 1.0);
@@ -133,6 +132,17 @@ void r_color0(inout vec4 c) {
 }
 )";
   }
+  return p;
+}
+
+// The prelude of a vertex shader's variant for instances drawn at once: an
+// input whose r_in has a w other than 0 reads one element for w instances.
+// Not in every vertex shader's: one that reads the instance id costs each
+// of its draws more, with instances or without.
+inline std::string MetalInstancedPrelude() {
+  std::string p = MetalShaderPrelude(hlsl::Stage::Vertex);
+  static const std::string by_vertex = "gl_VertexIndex * d.y";
+  p.replace(p.find(by_vertex), by_vertex.size(), "(d.w == 0 ? gl_VertexIndex : gl_InstanceIndex / d.w) * d.y");
   return p;
 }
 

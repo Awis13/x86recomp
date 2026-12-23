@@ -420,7 +420,8 @@ struct VertexStream {
   uint64_t buffer = 0;
   uint32_t buffer_offset = 0;
   bool dynamic = false;
-  // Hardware instancing divisor (0: per-vertex; >0: per-instance every N instances).
+  // With ShaderDraw::instance_count: how many instances share an element
+  // (0: the stream is by vertex).
   uint32_t instance_divisor = 0;
 };
 
@@ -444,11 +445,13 @@ struct ShaderDraw {
   uint64_t index_version = 0, index_buffer = 0;
   uint32_t index_offset = 0;
   bool index_dynamic = false;
-  // Drawn once per instance (instancing); streams of stride 0 hold
-  // per-instance data when drawn via CPU loop, or streams with
-  // instance_divisor > 0 when drawn via hardware instancing (instance_count > 1).
+  // Instancing: the draw is of one instance, and streams of stride 0 hold
+  // its data; or, where the device can (HasHardwareInstancing), of
+  // `instance_count`, and streams with an instance_divisor hold theirs.
+  // Then vs_program is needed, what `vs` was made from.
   bool instanced = false;
   uint32_t instance_count = 1;
+  const hlsl::Program* vs_program = nullptr;
   // Constant registers: float c (vs 256, ps 224), int i (16 x 4), bool b
   // (16).
   const float (*vs_float)[4] = nullptr;
@@ -487,8 +490,8 @@ class Device {
   // work. Without them, front ends draw fixed-function state with shaders
   // of their own.
   virtual bool HasFixedFunction() const { return true; }
-  // Whether DrawShader honours ShaderDraw::instance_count > 1 and
-  // VertexStream::instance_divisor > 0 in a single GPU draw call.
+  // Whether DrawShader draws several instances at once (ShaderDraw::
+  // instance_count).
   virtual bool HasHardwareInstancing() const { return false; }
 
   // ---- memory the CPU and the GPU share (Apple's unified memory)

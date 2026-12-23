@@ -678,6 +678,7 @@ void DrawCounted(Device& d, gfx::ShaderDraw& sd, const char* what) {
   }
   if (hw_instancing) {
     sd.instance_count = instances;
+    sd.vs_program = (ff ? ff->program : vs->program).get();
   } else {
     sd.instance_count = 1;
     if (instanced) {

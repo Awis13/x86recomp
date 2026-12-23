@@ -2312,7 +2312,9 @@ class MetalDevice final : public Device {
   // register.
 
   struct VsState {
-    int32_t in[16][4];  // per input slot: byte offset of vertex 0, stride, D3DDECLTYPE (-1: none), 0
+    // Per input slot: byte offset of vertex 0, stride, D3DDECLTYPE (-1:
+    // none), instances to an element (0: by vertex; MetalInstancedPrelude).
+    int32_t in[16][4];
     float pixel[4];     // 1 / viewport width, 1 / viewport height; jitter (clip space)
     float clip[6][4];   // SetClipPlane's, clip space
     int32_t clip_mask[4];  // CLIPPLANEENABLE; depth (r_position: 0 D3D9's, 1 reversed, 2 from w)
@@ -2353,7 +2355,10 @@ class MetalDevice final : public Device {
   // (SetRayForwardReflection, SetRayForwardShadow) before it is compiled;
   // the compile, wherever it runs, makes the patched MSL again from the
   // plain one and settles it (Give: without them if they do not compile).
-  ShaderId MakeShader(const hlsl::Program& prog, bool ahead, bool capture) {
+  //
+  // `instanced`: a vertex shader's variant for instances drawn at once
+  // (InstancedShaderFor).
+  ShaderId MakeShader(const hlsl::Program& prog, bool ahead, bool capture, bool instanced = false) {
     std::lock_guard<std::recursive_mutex> l(mu_);
     TakeOverFinished();
     const uint64_t perf_t0 = perf_ ? NowNs() : 0;
@@ -2387,7 +2392,8 @@ class MetalDevice final : public Device {
         sh.samplers = std::max(sh.samplers, smp.reg + 1);
       }
       bool vertex = prog.stage == hlsl::Stage::Vertex;
-      std::string glsl = "#version 450\n" + Prelude(prog.stage) + (capture ? MetalCaptureDefines() : "") + prog.glsl;
+      std::string glsl = "#version 450\n" + (instanced ? MetalInstancedPrelude() : Prelude(prog.stage)) +
+                         (capture ? MetalCaptureDefines() : "") + prog.glsl;
       // A translation with calls of r_rt_reflect or r_rt_shadow (hlsl::
       // RayReflectionCall, RayShadowCall):
       // its MSL given ray queries (rt_forward_reflection.h) each time it is
@@ -2850,6 +2856,7 @@ class MetalDevice final : public Device {
     if (it == shaders_.end() || sid >= kClearVs) return;
     const auto variants = std::move(it->second.variants);
     for (const auto& [mask, vid] : variants) DestroyShader(vid);  // `it` stays valid
+    if (it->second.instanced) DestroyShader(it->second.instanced);
     if (const ShaderId cap = it->second.capture) {
       Keep(it->second.capture_pipe);  // (recorded captures may still use it)
       DestroyShader(cap);
@@ -2913,7 +2920,8 @@ class MetalDevice final : public Device {
 
   void RecordDraw(const ShaderDraw& d) {
     EnsureTarget();
-    auto vit = shaders_.find(d.vs), pit = shaders_.find(d.ps);
+    const ShaderId vs_id = d.vs_program ? InstancedShaderFor(d) : d.vs;
+    auto vit = shaders_.find(vs_id), pit = shaders_.find(d.ps);
     if (vit == shaders_.end() || pit == shaders_.end()) return;
     const Shader& vs = vit->second;
     const Shader& ps = pit->second;
@@ -2969,7 +2977,7 @@ class MetalDevice final : public Device {
     // the variant drawn (whose compile settles whether it has the ray
     // queries).
     const Shader& drawn_ps = ps_id == d.ps ? ps : shaders_.at(ps_id);
-    if (!vs.fn) EnsureShader(d.vs);
+    if (!vs.fn) EnsureShader(vs_id);
     if (!drawn_ps.fn) EnsureShader(ps_id);
     // One tracing its reflections itself (the shader drawn has the ray
     // queries; the game took the one it named): what it traces with.
@@ -3022,7 +3030,7 @@ class MetalDevice final : public Device {
 
     // Pipeline: shaders, blending, write masks.
     PipeKey pk = PassKey();
-    pk.vs = d.vs;
+    pk.vs = vs_id;
     pk.ps = ps_id;
     if (rs_[27]) {  // ALPHABLENDENABLE
       uint32_t s = rs_[19], dst = rs_[20];
@@ -6488,6 +6496,7 @@ void main() {
     std::shared_ptr<const hlsl::Program> program;
     std::unordered_map<uint32_t, ShaderId> variants;
     bool has_lean = false;  // also made lean (MslOptions(false)): kLeanPs
+    ShaderId instanced = 0;  // vertex shaders: the variant for instances at once (InstancedShaderFor)
     // Vertex shaders: the capture variant (CaptureShaderFor) and its
     // pipeline, or that it has none.
     ShaderId capture = 0;
@@ -6578,6 +6587,17 @@ void main() {
     const ShaderId vid = MakeShader(v, false, false);  // drawn at once; ps stays valid: shaders_ is node-based
     ps.without_depth = vid;
     return vid;
+  }
+
+  // The variant of a draw's vertex shader that draws its instances at once,
+  // made for the first such draw (0 for an unknown shader). A shader of its
+  // own, so that no other draw's reads the instance id.
+  ShaderId InstancedShaderFor(const ShaderDraw& d) {
+    auto it = shaders_.find(d.vs);
+    if (it == shaders_.end()) return 0;
+    Shader& vs = it->second;
+    if (!vs.instanced) vs.instanced = MakeShader(*d.vs_program, false, false, true);  // vs stays valid: node-based
+    return vs.instanced;
   }
 
   // The capture variant of vertex shader `vs` (hlsl/capture_position.h),
