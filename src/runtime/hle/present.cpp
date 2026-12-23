@@ -47,11 +47,13 @@ namespace {
 std::mutex g_shot_mu;
 std::string g_shot_path;  // RequestShot's, until the next frame saves it
 
-void SaveFrame(gfx::Device& dev, int w, int h, const std::string& path) {
+// Whether its motion was saved too (<ID>_SHOT_MOTION=1).
+bool SaveFrame(gfx::Device& dev, int w, int h, const std::string& path) {
+  bool motion = false;
   std::vector<uint8_t> px(size_t(w) * h * 4);
   dev.ReadBackFront({0, 0, w, h}, px.data(), uint32_t(w * 4), gfx::Format::X8R8G8B8);
   if (const char* e = Env("SHOT_MOTION"); e && *e == '1')
-    dev.SaveMotion((path + ".motion").c_str());
+    motion = dev.SaveMotion((path + ".motion").c_str());
   // Relative to the working directory (SDL would take a relative path from
   // the app bundle on iOS).
   std::string file = path;
@@ -63,6 +65,7 @@ void SaveFrame(gfx::Device& dev, int w, int h, const std::string& path) {
     SDL_SaveBMP(surf, file.c_str());
     SDL_DestroySurface(surf);
   }
+  return motion;
 }
 
 }  // namespace
@@ -141,9 +144,7 @@ void PresentFrame(gfx::Device& dev, int w, int h) {
     requested.swap(g_shot_path);
   }
   if (!requested.empty()) {
-    SaveFrame(dev, w, h, requested);
-    if (const char* e = Env("SHOT_MOTION"); e && *e == '1')
-      WarnF("gfx: motion shot %d %s\n", frame, requested.c_str());
+    if (SaveFrame(dev, w, h, requested)) WarnF("gfx: motion shot %d %s\n", frame, requested.c_str());
   }
   // Loading screens present without pumping messages; keep answering the
   // window system (compositor pings) so the window does not look hung.

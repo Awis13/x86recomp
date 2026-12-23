@@ -614,7 +614,8 @@ class Device {
   virtual void ReadBackFront(const Rect& r, void* dst, uint32_t pitch,
                              Format fmt) = 0;
   // Diagnostic companion to a screenshot, immediately after ReadBackFront.
-  virtual void SaveMotion(const char* /*path*/) {}
+  // Whether it wrote the file.
+  virtual bool SaveMotion(const char* /*path*/) { return false; }
   // Shows the front buffer as it is now.
   virtual void PresentFront() = 0;
 
@@ -878,8 +879,9 @@ class Device {
 // opaque; object motion pairs a draw only with the same owner's draws of
 // the previous frame, so identical parts of different objects never pair.
 // `tracked`: capture its motion even where its shaders carry no motion
-// group (something that moves of itself). An owner reused for another
-// object costs that object's first frame of history, nothing else.
+// group (something that moves of itself). Never give an owner to another
+// object later: the same mesh near the old object's last place would pair
+// with it.
 struct DrawOwner {
   uint64_t id = 0;
   bool tracked = false;

@@ -24,6 +24,7 @@
 #include "runtime/gfx/metal_archive.h"
 #include "runtime/gfx/metal_cache.h"
 #include "runtime/gfx/rt_forward_reflection.h"
+#include "runtime/gfx/temporal_motion.h"
 
 namespace recomp::gfx {
 
@@ -31,23 +32,25 @@ namespace {
 
 // A function to compile: a translated shader's, with the alpha test or
 // without it (`full` false: its lean variant); a pixel shader's with the
-// ray queries (`forward`: kRtForwardPs) or without.
+// ray queries (`forward`: kRtForwardPs) or without; a vertex shader's with
+// precise math (`precise`: kPreciseVs) or without.
 struct FunctionSpec {
   uint64_t hash;
-  bool vertex, full, forward;
+  bool vertex, full, forward, precise;
 };
 
-uint64_t FunctionKey(uint64_t hash, bool full, bool forward) {
-  return hash * 4 + (full ? 0 : 1) + (forward ? 2 : 0);
+uint64_t FunctionKey(uint64_t hash, bool full, bool forward, bool precise) {
+  return hash * 8 + (full ? 0 : 1) + (forward ? 2 : 0) + (precise ? 4 : 0);
 }
 
 // A translated shader's function from its plain MSL, made as the game
 // makes it (metal_device.mm: CompileShader, RtForwardCompile, Lean), so
-// that the archive matches: a vertex shader's as it is; a pixel shader's
-// given the ray queries where `forward` (RtForwardReflectionPatch, plain
-// where they cannot be put in or do not compile), then its lean macros,
-// compiled with the alpha test (`full`) or without it. Nil where it does
-// not compile, with the compiler's words in `why`.
+// that the archive matches: a vertex shader's as it is, with precise math
+// where `precise`; a pixel shader's given the ray queries where `forward`
+// (RtForwardReflectionPatch, plain where they cannot be put in or do not
+// compile), then its lean macros, compiled with the alpha test (`full`) or
+// without it. Nil where it does not compile, with the compiler's words in
+// `why`.
 id<MTLFunction> CompileFunction(id<MTLDevice> dev, const std::string& plain, const FunctionSpec& f,
                                 std::string* why) {
   for (int patched = f.forward ? 1 : 0; patched >= 0; patched--) {
@@ -56,7 +59,9 @@ id<MTLFunction> CompileFunction(id<MTLDevice> dev, const std::string& plain, con
     const bool has_lean = MetalLeanMacros(&text, f.vertex);
     NSError* err = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:@(text.c_str())
-                                           options:has_lean ? LeanMslOptions(f.full) : nil
+                                           options:f.precise    ? TemporalPositionOptions()
+                                                   : has_lean ? LeanMslOptions(f.full)
+                                                              : nil
                                              error:&err];
     if (id<MTLFunction> fn = [lib newFunctionWithName:@"main0"]) return fn;
     // (What the last try said, for the caller's message.)
@@ -143,14 +148,17 @@ Plan MakePlan(const std::string& dir, id<MTLDevice> dev) {
     auto vs = msl.find(r.vs), ps = msl.find(r.ps);
     if (vs == msl.end() || ps == msl.end()) continue;
     const bool lean = r.key.lean & kLeanPs, forward = r.key.lean & kRtForwardPs;
+    const bool precise = r.key.lean & kPreciseVs;
     if (lean) {
       // A lean variant needs the alpha test's macro (MetalLeanMacros).
       std::string text = ps->second;
       if (!MetalLeanMacros(&text, false)) continue;
     }
     p.recipes.push_back(r);
-    if (fns.insert(FunctionKey(r.vs, true, false)).second) p.functions.push_back({r.vs, true, true, false});
-    if (fns.insert(FunctionKey(r.ps, !lean, forward)).second) p.functions.push_back({r.ps, false, !lean, forward});
+    if (fns.insert(FunctionKey(r.vs, true, false, precise)).second)
+      p.functions.push_back({r.vs, true, true, false, precise});
+    if (fns.insert(FunctionKey(r.ps, !lean, forward, false)).second)
+      p.functions.push_back({r.ps, false, !lean, forward, false});
   }
   return p;
 }
@@ -265,7 +273,7 @@ PrewarmResult PrewarmCaches(const PrewarmProgress& progress, const std::atomic<b
                      why.empty() ? "main0 function unavailable" : why.c_str());
       {
         std::lock_guard<std::mutex> l(fn_mu);
-        fns[FunctionKey(f.hash, f.full, f.forward)] = fn;
+        fns[FunctionKey(f.hash, f.full, f.forward, f.precise)] = fn;
       }
       report("shaders");
     });
@@ -277,8 +285,8 @@ PrewarmResult PrewarmCaches(const PrewarmProgress& progress, const std::atomic<b
       id<MTLFunction> vs = nil, ps = nil;
       {
         std::lock_guard<std::mutex> l(fn_mu);
-        vs = fns[FunctionKey(r.vs, true, false)];
-        ps = fns[FunctionKey(r.ps, !(r.key.lean & kLeanPs), (r.key.lean & kRtForwardPs) != 0)];
+        vs = fns[FunctionKey(r.vs, true, false, (r.key.lean & kPreciseVs) != 0)];
+        ps = fns[FunctionKey(r.ps, !(r.key.lean & kLeanPs), (r.key.lean & kRtForwardPs) != 0, false)];
       }
       bool built = false;
       if (vs && ps) {

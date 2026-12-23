@@ -1488,14 +1488,14 @@ class MetalDevice final : public Device {
   // The synchronous front-buffer readback has already drained the queue.
   // Diagnostic shots only. Store actual inputs, including the camera
   // reprojection so a reader can distinguish object from camera motion.
-  void SaveMotion(const char* path) override {
+  bool SaveMotion(const char* path) override {
     std::lock_guard<std::recursive_mutex> l(mu_);
-    if (!motion_presented_ || !motion_tex_ || !fx_depth_) return;
+    if (!motion_presented_ || !motion_tex_ || !fx_depth_) return false;
     const uint32_t w = uint32_t(motion_tex_.width), h = uint32_t(motion_tex_.height);
     const size_t pixels = size_t(w) * h;
     const bool mask = reactive_tex_ != nil;
     auto buf = [dev_ newBufferWithLength:pixels * (mask ? 9 : 8) options:MTLResourceStorageModeShared];
-    if (!buf) return;
+    if (!buf) return false;
     auto cmd = [queue_ commandBuffer];
     auto blit = [cmd blitCommandEncoder];
     auto copy = [&](id<MTLTexture> tex, size_t offset, size_t bpp) {
@@ -1518,15 +1518,16 @@ class MetalDevice final : public Device {
     [blit endEncoding];
     [cmd commit];
     [cmd waitUntilCompleted];
-    if (cmd.status != MTLCommandBufferStatusCompleted) return;
+    if (cmd.status != MTLCommandBufferStatusCompleted) return false;
+    bool saved = false;
     if (FILE* f = std::fopen(path, "wbx")) {
       // Width, height, mask present and temporal reset, then 16 floats
       // (column-major), RG16Float UV, Depth32Float, optional R8Unorm.
       const uint32_t header[] = {w, h, mask, motion_reset_};
-      std::fwrite(header, 1, sizeof header, f);
-      std::fwrite(motion_camera_, 1, sizeof motion_camera_, f);
-      std::fwrite(buf.contents, 1, buf.length, f);
-      std::fclose(f);
+      saved = std::fwrite(header, 1, sizeof header, f) == sizeof header &&
+              std::fwrite(motion_camera_, 1, sizeof motion_camera_, f) == sizeof motion_camera_ &&
+              std::fwrite(buf.contents, 1, buf.length, f) == buf.length;
+      saved = std::fclose(f) == 0 && saved;
       if (scene) {
         if (FILE* output = std::fopen((std::string(path) + ".scene").c_str(), "wbx")) {
           std::fwrite(&scene_header_, 1, sizeof scene_header_, output);
@@ -1546,6 +1547,7 @@ class MetalDevice final : public Device {
         }
       }
     }
+    return saved;
   }
 
   void PresentFront() override {
@@ -1780,7 +1782,7 @@ class MetalDevice final : public Device {
                  double(record_ns) * 1e-6, note_ns * 1e-6, double(c.snapshot_ns) * 1e-6, double(c.rt_end_ns) * 1e-6);
     if (objects_) {
       const auto& m = c.motion;
-      FrameLogLine("m %llu %u %u %u %u %u %u %u %u %.4f %.4f %u", (unsigned long long)serial_,
+      FrameLogLine("o %llu %u %u %u %u %u %u %u %u %.4f %.4f %u", (unsigned long long)serial_,
                    m.draws, m.vertices, m.matched, m.draws - m.matched, m.ambiguous, m.dropped,
                    c.pack_failed, c.reference, c.capture_ns * 1e-6, c.match_ns * 1e-6, m.owned);
     }
@@ -2142,7 +2144,7 @@ class MetalDevice final : public Device {
       std::fprintf(stderr, "gfx: MetalFX sampling: %d phases, material LOD bias %.3f\n",
                    sampling_.phases, sampling_.bias);
     }
-    if (@available(macOS 14.4, iOS 17.4, tvOS 27.1, *)) reactive_ = reactive;
+    if (@available(macOS 14.4, iOS 17.4, tvOS 27.2, *)) reactive_ = reactive;
     if (reactive && !reactive_) WarnF("gfx: reactive mask unsupported on this OS\n");
     if (!reactive_ && !motion) return;
     if (world_register < 0 || world_register > 252)
@@ -3114,6 +3116,7 @@ class MetalDevice final : public Device {
     const bool ps_lean = drawn_ps.has_lean;
     if (ps_lean && (!rs_[15] || rs_[25] == 8)) pk.lean |= kLeanPs;
     if (drawn_ps.rt_forward) pk.lean |= kRtForwardPs;
+    if (objects_) pk.lean |= kPreciseVs;
     BindPipeline(pk);
 
     // Depth and stencil.
@@ -5748,7 +5751,7 @@ class MetalDevice final : public Device {
       id<MTLFXTemporalScaler> sc = nil;
       if (reactive_tex_) Keep(reactive_tex_);
       reactive_tex_ = nil;
-      if (@available(macOS 14.4, iOS 17.4, tvOS 27.1, *)) {
+      if (@available(macOS 14.4, iOS 17.4, tvOS 27.2, *)) {
         if (reactive_) {
           sd.reactiveMaskTextureEnabled = YES;
           sd.reactiveMaskTextureFormat = MTLPixelFormatR8Unorm;
@@ -6230,7 +6233,7 @@ void main() {
           sc.colorTexture = low;
           sc.depthTexture = fxd;
           sc.motionTexture = motion;
-          if (@available(macOS 14.4, iOS 17.4, tvOS 27.1, *)) {
+          if (@available(macOS 14.4, iOS 17.4, tvOS 27.2, *)) {
             if (mask) sc.reactiveMaskTexture = mask;
           }
           sc.outputTexture = out;
@@ -6385,6 +6388,9 @@ void main() {
     const bool reference_step = shot_phase_ == ShotPhase::Middle || shot_phase_ == ShotPhase::Last;
     const bool keep_anchor = shot_phase_ == ShotPhase::Middle && shot_scaler_ && scene_presented_ &&
                              temporal_resolved_ && !motion_reset_;
+    // The main scaler sat out this frame. Unless its last one is kept as the
+    // previous frame, its history no longer matches the camera and geometry.
+    if (shot_phase_ == ShotPhase::Middle && shot_scaler_ && !keep_anchor) fx_reset_ = true;
     if (reference_step) {
       if (scene_presented_ && !motion_reset_ && shot_scaler_)
         WarnF("gfx: reference %c %llu from %llu\n", keep_anchor ? 'B' : 'C',
@@ -8750,6 +8756,7 @@ void main() {
       // (Recorded with the ray queries or without: drawn now the same way,
       // else no draw would find it.)
       if (bool(k.lean & kRtForwardPs) != shaders_.at(k.ps).rt_forward) continue;
+      if (bool(k.lean & kPreciseVs) != (objects_ != nullptr)) continue;
       NSString* src = nil;  // the pixel shader's MSL, for its lean variant
       if (k.lean & kLeanPs) {
         auto m = msl_cache_.find(r.ps);

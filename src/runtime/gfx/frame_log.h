@@ -15,7 +15,7 @@
 //        a frame presented (the render thread, at Present): the device's
 //        frame serial, ms since the last one, its draws, render passes and
 //        recorded ops
-//   m <serial> <captured> <vertices> <matched> <unmatched> <ambiguous> <dropped>
+//   o <serial> <captured> <vertices> <matched> <unmatched> <ambiguous> <dropped>
 //     <pack_failed> <reference> <capture_ms> <match_ms> <owned>
 //        optional temporal object diagnostics. Ambiguous is a subset of
 //        unmatched. Dropped counts draws beyond the GPU or index budget.
