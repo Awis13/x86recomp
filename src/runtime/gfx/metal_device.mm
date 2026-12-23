@@ -3159,9 +3159,10 @@ class MetalDevice final : public Device {
       Copy& c = copies[in.stream];
       size_t span;
       if (vsm.instance_divisor > 0) {
-        const uint32_t elems = (inst_cnt - 1) / vsm.instance_divisor + 1;
+        // (The last element whole: like a stride of 0's, of unknown size,
+        // which may be more than the stride.)
         c.start = 0;
-        span = vsm.stride ? size_t(elems) * vsm.stride : std::min<size_t>(vsm.size, 256);
+        span = size_t((inst_cnt - 1) / vsm.instance_divisor) * vsm.stride + 256;
       } else {
         c.start = first * vsm.stride;
         // (A stride of 0, an instance's data: one element, of unknown size.)
@@ -3213,9 +3214,7 @@ class MetalDevice final : public Device {
                           indexType:it
                         indexBuffer:ib.buf
                   indexBufferOffset:ib.off
-                      instanceCount:inst_cnt
-                         baseVertex:0
-                       baseInstance:0];
+                      instanceCount:inst_cnt];
       });
     } else if (d.prim == 6) {
       Slice ib = FanIndices(d, count);
@@ -3226,9 +3225,7 @@ class MetalDevice final : public Device {
                           indexType:MTLIndexTypeUInt32
                         indexBuffer:ib.buf
                   indexBufferOffset:ib.off
-                      instanceCount:inst_cnt
-                         baseVertex:0
-                       baseInstance:0];
+                      instanceCount:inst_cnt];
       });
     } else {
       Rec([this, type, n, inst_cnt] {
