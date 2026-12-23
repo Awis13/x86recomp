@@ -223,6 +223,15 @@ void PingFiber(Ctx& c) {
   }
 }
 
+// An import that sees itself named by the watchdog; with a non-zero
+// argument it is left by an exception.
+bool g_named = false;
+HLE("test.dll", Named, 1) {
+  g_named = t_wd_hle_name && !std::strcmp(t_wd_hle_name, "Named") && t_wd_hle_ret == kPingMain + 9;
+  if (hle::Arg(c, 0)) throw 1;
+  return 0;
+}
+
 void PingMain(Ctx& c) {
   Thread* t = c.thread;
   Check(Fs(c, 0x10) == 0x1E00, "TEB+0x10 of a thread that is not a fiber is not 0x1E00");
@@ -280,6 +289,18 @@ void PingMain(Ctx& c) {
   Check(teb, "the converted thread's TEB fields changed across SwitchToFiber");
   Check(g_fiber_teb_ok, "the fiber's TEB fields changed across SwitchToFiber");
   Check(g_fiber_wd_ok, "the watchdog names an import call while the fiber runs guest code");
+  for (uint32_t leave : {0u, 1u}) {
+    const uint32_t esp = c.esp;
+    uint32_t thrown = 0;
+    try {
+      Import(c, hle::ImportThunk("test.dll", "Named"), {leave}, kPingMain + 9);
+    } catch (int) {
+      thrown = 1;
+      c.esp = esp;
+    }
+    Check(g_named && thrown == leave && !t_wd_hle_name && !t_wd_hle_ret,
+          "the watchdog does not name an import while it runs, and only then");
+  }
   Check(own, "a counter in the converted thread's guest frame changed");
   Check(other, "the fiber did not run once per switch");
   // A fiber switched away from has its stack fields in its FIBER.

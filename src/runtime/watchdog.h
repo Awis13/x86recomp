@@ -24,7 +24,9 @@ void WatchdogAppActive(bool active);
 // The import a thread is executing (innermost) and its guest return
 // address, maintained by hle::CallThunk; null outside imports. Exception
 // unwinds through an import leave them stale, so dumps say "last".
-extern thread_local const char* t_wd_hle_name;
-extern thread_local uint64_t t_wd_hle_ret;
+// constinit: every import uses them six times, and without it each use would
+// first ask whether they still need initialising (on macOS with a call).
+extern constinit thread_local const char* t_wd_hle_name;
+extern constinit thread_local uint64_t t_wd_hle_ret;
 
 }  // namespace recomp

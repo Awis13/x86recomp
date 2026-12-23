@@ -25,8 +25,8 @@
 
 namespace recomp {
 
-thread_local const char* t_wd_hle_name = nullptr;
-thread_local uint64_t t_wd_hle_ret = 0;
+constinit thread_local const char* t_wd_hle_name = nullptr;
+constinit thread_local uint64_t t_wd_hle_ret = 0;
 
 namespace {
 
