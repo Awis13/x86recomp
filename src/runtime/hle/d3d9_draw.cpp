@@ -637,8 +637,9 @@ void DrawCounted(Device& d, gfx::ShaderDraw& sd, const char* what) {
 
   // Instancing (SetStreamSourceFreq, indexed draws only): stream 0 has
   // INDEXEDDATA | the number of instances, the others INSTANCEDATA | how
-  // many instances share an element. Drawn once per instance, those streams
-  // at the instance's element with a stride of 0 (every vertex reads it).
+  // many instances share an element. Use hardware instancing in one GPU draw
+  // when supported (and ray-tracing capture is not active); otherwise fall
+  // back to one draw per instance with stride 0.
   constexpr uint32_t kIndexedData = 0x40000000, kInstanceData = 0x80000000;
   const uint32_t freq0 = d.streams[0].freq;
   const bool instanced = sd.indices && !sd.streams[0].data && (freq0 & kIndexedData);
@@ -647,6 +648,7 @@ void DrawCounted(Device& d, gfx::ShaderDraw& sd, const char* what) {
   sd.instanced = instanced;
   // Buffer versions only for a device that asks (ray tracing).
   const bool versions = d.buffer_versions;
+  bool hw_instancing = instanced && instances > 1 && !versions && d.gfx->HasHardwareInstancing();
   const uint64_t frame = versions ? d.gfx->FrameSerial() : 0;
   for (int s = 0; s < 16; s++) {
     const Device::Stream& st = d.streams[s];
@@ -665,8 +667,27 @@ void DrawCounted(Device& d, gfx::ShaderDraw& sd, const char* what) {
     }
     NoteBufferUse(d, b);
     if (instanced && (st.freq & kInstanceData)) {
+      const uint32_t div = std::max<uint32_t>(st.freq & 0x3FFFFFFF, 1);
       per_instance[s] = sd.streams[s];
-      sd.streams[s].stride = 0;
+      if (hw_instancing) {
+        const uint64_t last_off = uint64_t((instances - 1) / div) * st.stride;
+        if (last_off >= sd.streams[s].size) hw_instancing = false;
+      }
+      sd.streams[s].instance_divisor = div;
+    }
+  }
+  if (hw_instancing) {
+    sd.instance_count = instances;
+    sd.vs_program = (ff ? ff->program : vs->program).get();
+  } else {
+    sd.instance_count = 1;
+    if (instanced) {
+      for (int s = 0; s < 16; s++) {
+        if (per_instance[s].data) {
+          sd.streams[s].stride = 0;
+          sd.streams[s].instance_divisor = 0;
+        }
+      }
     }
   }
 
@@ -696,6 +717,7 @@ void DrawCounted(Device& d, gfx::ShaderDraw& sd, const char* what) {
   sd.viewport = changes.has_viewport ? &changes.viewport : nullptr;
   sd.scissor = changes.has_scissor ? &changes.scissor : nullptr;
   d.gfx->DrawShader(sd);
+  if (hw_instancing) return;
   sd.states = nullptr;  // (applied by the first instance)
   sd.state_count = 0;
   sd.viewport = nullptr;

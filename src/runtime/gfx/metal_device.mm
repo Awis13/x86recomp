@@ -823,6 +823,7 @@ class MetalDevice final : public Device {
   }
 
   bool HasFixedFunction() const override { return false; }
+  bool HasHardwareInstancing() const override { return true; }
 
   // ---- memory shared with the GPU
 
@@ -2296,7 +2297,9 @@ class MetalDevice final : public Device {
   // register.
 
   struct VsState {
-    int32_t in[16][4];  // per input slot: byte offset of vertex 0, stride, D3DDECLTYPE (-1: none), 0
+    // Per input slot: byte offset of vertex 0, stride, D3DDECLTYPE (-1:
+    // none), instances to an element (0: by vertex; MetalInstancedPrelude).
+    int32_t in[16][4];
     float pixel[4];     // 1 / viewport width, 1 / viewport height; jitter (clip space)
     float clip[6][4];   // SetClipPlane's, clip space
     int32_t clip_mask[4];  // CLIPPLANEENABLE; depth (r_position: 0 D3D9's, 1 reversed, 2 from w)
@@ -2337,7 +2340,10 @@ class MetalDevice final : public Device {
   // (SetRayForwardReflection, SetRayForwardShadow) before it is compiled;
   // the compile, wherever it runs, makes the patched MSL again from the
   // plain one and settles it (Give: without them if they do not compile).
-  ShaderId MakeShader(const hlsl::Program& prog, bool ahead, bool capture) {
+  //
+  // `instanced`: a vertex shader's variant for instances drawn at once
+  // (InstancedShaderFor).
+  ShaderId MakeShader(const hlsl::Program& prog, bool ahead, bool capture, bool instanced = false) {
     std::lock_guard<std::recursive_mutex> l(mu_);
     TakeOverFinished();
     const uint64_t perf_t0 = perf_ ? NowNs() : 0;
@@ -2371,7 +2377,8 @@ class MetalDevice final : public Device {
         sh.samplers = std::max(sh.samplers, smp.reg + 1);
       }
       bool vertex = prog.stage == hlsl::Stage::Vertex;
-      std::string glsl = "#version 450\n" + Prelude(prog.stage) + (capture ? MetalCaptureDefines() : "") + prog.glsl;
+      std::string glsl = "#version 450\n" + (instanced ? MetalInstancedPrelude() : Prelude(prog.stage)) +
+                         (capture ? MetalCaptureDefines() : "") + prog.glsl;
       // A translation with calls of r_rt_reflect or r_rt_shadow (hlsl::
       // RayReflectionCall, RayShadowCall):
       // its MSL given ray queries (rt_forward_reflection.h) each time it is
@@ -2834,6 +2841,7 @@ class MetalDevice final : public Device {
     if (it == shaders_.end() || sid >= kClearVs) return;
     const auto variants = std::move(it->second.variants);
     for (const auto& [mask, vid] : variants) DestroyShader(vid);  // `it` stays valid
+    if (it->second.instanced) DestroyShader(it->second.instanced);
     if (const ShaderId cap = it->second.capture) {
       Keep(it->second.capture_pipe);  // (recorded captures may still use it)
       DestroyShader(cap);
@@ -2895,7 +2903,8 @@ class MetalDevice final : public Device {
 
   void RecordDraw(const ShaderDraw& d) {
     EnsureTarget();
-    auto vit = shaders_.find(d.vs), pit = shaders_.find(d.ps);
+    const ShaderId vs_id = d.vs_program ? InstancedShaderFor(d) : d.vs;
+    auto vit = shaders_.find(vs_id), pit = shaders_.find(d.ps);
     if (vit == shaders_.end() || pit == shaders_.end()) return;
     const Shader& vs = vit->second;
     const Shader& ps = pit->second;
@@ -2951,7 +2960,7 @@ class MetalDevice final : public Device {
     // the variant drawn (whose compile settles whether it has the ray
     // queries).
     const Shader& drawn_ps = ps_id == d.ps ? ps : shaders_.at(ps_id);
-    if (!vs.fn) EnsureShader(d.vs);
+    if (!vs.fn) EnsureShader(vs_id);
     if (!drawn_ps.fn) EnsureShader(ps_id);
     // One tracing its reflections itself (the shader drawn has the ray
     // queries; the game took the one it named): what it traces with.
@@ -3004,7 +3013,7 @@ class MetalDevice final : public Device {
 
     // Pipeline: shaders, blending, write masks.
     PipeKey pk = PassKey();
-    pk.vs = d.vs;
+    pk.vs = vs_id;
     pk.ps = ps_id;
     if (rs_[27]) {  // ALPHABLENDENABLE
       uint32_t s = rs_[19], dst = rs_[20];
@@ -3124,6 +3133,7 @@ class MetalDevice final : public Device {
     }
     const int64_t first = int64_t(d.base_vertex) + (indexed ? d.min_index : 0);
     const uint32_t nverts = indexed ? d.vertex_count : n;
+    const uint32_t inst_cnt = std::max<uint32_t>(d.instance_count, 1u);
     VsState st{};
     struct Copy {
       int64_t start, end;
@@ -3138,9 +3148,17 @@ class MetalDevice final : public Device {
         continue;
       const VertexStream& vsm = d.streams[in.stream];
       Copy& c = copies[in.stream];
-      c.start = first * vsm.stride;
-      // (A stride of 0, an instance's data: one element, of unknown size.)
-      const size_t span = vsm.stride ? size_t(nverts) * vsm.stride : std::min<size_t>(vsm.size, 256);
+      size_t span;
+      if (vsm.instance_divisor > 0) {
+        // (The last element whole: like a stride of 0's, of unknown size,
+        // which may be more than the stride.)
+        c.start = 0;
+        span = size_t((inst_cnt - 1) / vsm.instance_divisor) * vsm.stride + 256;
+      } else {
+        c.start = first * vsm.stride;
+        // (A stride of 0, an instance's data: one element, of unknown size.)
+        span = vsm.stride ? size_t(nverts) * vsm.stride : std::min<size_t>(vsm.size, 256);
+      }
       c.end = std::min<int64_t>(c.start + int64_t(span), vsm.size);
       c.pos = total;
       // Room for a whole last vertex and the shader's unaligned reads.
@@ -3162,9 +3180,11 @@ class MetalDevice final : public Device {
       }
       const VertexStream& vsm = d.streams[in.stream];
       st.in[i][0] = int32_t(vb.off + copies[in.stream].pos) -
-                    int32_t(indexed ? d.min_index : 0) * int32_t(vsm.stride) + int32_t(in.offset);
+                    (vsm.instance_divisor > 0 ? 0 : int32_t(indexed ? d.min_index : 0) * int32_t(vsm.stride)) +
+                    int32_t(in.offset);
       st.in[i][1] = int32_t(vsm.stride);
       st.in[i][2] = int32_t(in.type);
+      st.in[i][3] = int32_t(vsm.instance_divisor);
     }
     PixelState(st.pixel);
     ClipState(st, d, vs);
@@ -3178,28 +3198,30 @@ class MetalDevice final : public Device {
       Slice ib = Alloc(bytes, 4);
       std::memcpy(ib.cpu, d.indices, bytes);
       const MTLIndexType it = d.index_size == 4 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
-      Rec([this, type, n, it, ib] {
-        GpDraw(n);
+      Rec([this, type, n, it, ib, inst_cnt] {
+        GpDraw(n * inst_cnt);
         [enc_ drawIndexedPrimitives:type
                          indexCount:n
                           indexType:it
                         indexBuffer:ib.buf
-                  indexBufferOffset:ib.off];
+                  indexBufferOffset:ib.off
+                      instanceCount:inst_cnt];
       });
     } else if (d.prim == 6) {
       Slice ib = FanIndices(d, count);
-      Rec([this, type, count, ib] {
-        GpDraw(count * 3);
+      Rec([this, type, count, ib, inst_cnt] {
+        GpDraw(count * 3 * inst_cnt);
         [enc_ drawIndexedPrimitives:type
                          indexCount:count * 3
                           indexType:MTLIndexTypeUInt32
                         indexBuffer:ib.buf
-                  indexBufferOffset:ib.off];
+                  indexBufferOffset:ib.off
+                      instanceCount:inst_cnt];
       });
     } else {
-      Rec([this, type, n] {
-        GpDraw(n);
-        [enc_ drawPrimitives:type vertexStart:0 vertexCount:n];
+      Rec([this, type, n, inst_cnt] {
+        GpDraw(n * inst_cnt);
+        [enc_ drawPrimitives:type vertexStart:0 vertexCount:n instanceCount:inst_cnt];
       });
     }
     if (cap.vs) RtCaptureTimed(cap, false, d.base_vertex, timed);
@@ -6457,6 +6479,7 @@ void main() {
     std::shared_ptr<const hlsl::Program> program;
     std::unordered_map<uint32_t, ShaderId> variants;
     bool has_lean = false;  // also made lean (MslOptions(false)): kLeanPs
+    ShaderId instanced = 0;  // vertex shaders: the variant for instances at once (InstancedShaderFor)
     // Vertex shaders: the capture variant (CaptureShaderFor) and its
     // pipeline, or that it has none.
     ShaderId capture = 0;
@@ -6547,6 +6570,17 @@ void main() {
     const ShaderId vid = MakeShader(v, false, false);  // drawn at once; ps stays valid: shaders_ is node-based
     ps.without_depth = vid;
     return vid;
+  }
+
+  // The variant of a draw's vertex shader that draws its instances at once,
+  // made for the first such draw (0 for an unknown shader). A shader of its
+  // own, so that no other draw's reads the instance id.
+  ShaderId InstancedShaderFor(const ShaderDraw& d) {
+    auto it = shaders_.find(d.vs);
+    if (it == shaders_.end()) return 0;
+    Shader& vs = it->second;
+    if (!vs.instanced) vs.instanced = MakeShader(*d.vs_program, false, false, true);  // vs stays valid: node-based
+    return vs.instanced;
   }
 
   // The capture variant of vertex shader `vs` (hlsl/capture_position.h),
@@ -6673,6 +6707,7 @@ void main() {
   void DrawInPlace(const ShaderDraw& d, const Shader& vs, MTLPrimitiveType type, uint32_t n,
                    uint32_t count) {
     const Shader& ps = shaders_.find(d.ps)->second;
+    const uint32_t inst_cnt = std::max<uint32_t>(d.instance_count, 1u);
     VsState st{};
     for (size_t i = 0; i < vs.inputs; i++) {
       VertexInput in = i < d.input_count ? d.inputs[i] : VertexInput{};
@@ -6684,6 +6719,7 @@ void main() {
       st.in[i][0] = int32_t(vsm.data - shared_lo_) + int32_t(in.offset);
       st.in[i][1] = int32_t(vsm.stride);
       st.in[i][2] = int32_t(in.type);
+      st.in[i][3] = int32_t(vsm.instance_divisor);
     }
     PixelState(st.pixel);
     ClipState(st, d, vs);
@@ -6694,14 +6730,14 @@ void main() {
     if (d.prim == 6) {
       Slice ib = FanIndices(d, count);
       const int32_t base = d.base_vertex;
-      Rec([this, type, count, ib, base] {
-        GpDraw(count * 3);
+      Rec([this, type, count, ib, base, inst_cnt] {
+        GpDraw(count * 3 * inst_cnt);
         [enc_ drawIndexedPrimitives:type
                          indexCount:count * 3
                           indexType:MTLIndexTypeUInt32
                         indexBuffer:ib.buf
                   indexBufferOffset:ib.off
-                      instanceCount:1
+                      instanceCount:inst_cnt
                          baseVertex:base
                        baseInstance:0];
       });
@@ -6718,22 +6754,22 @@ void main() {
         off = s.off;
       }
       const int32_t base = d.base_vertex;
-      Rec([this, type, n, it, buf, off, base] {
-        GpDraw(n);
+      Rec([this, type, n, it, buf, off, base, inst_cnt] {
+        GpDraw(n * inst_cnt);
         [enc_ drawIndexedPrimitives:type
                          indexCount:n
                           indexType:it
                         indexBuffer:buf
                   indexBufferOffset:off
-                      instanceCount:1
+                      instanceCount:inst_cnt
                          baseVertex:base
                        baseInstance:0];
       });
     } else {
       const NSUInteger start = NSUInteger(std::max(d.base_vertex, 0));
-      Rec([this, type, n, start] {
-        GpDraw(n);
-        [enc_ drawPrimitives:type vertexStart:start vertexCount:n];
+      Rec([this, type, n, start, inst_cnt] {
+        GpDraw(n * inst_cnt);
+        [enc_ drawPrimitives:type vertexStart:start vertexCount:n instanceCount:inst_cnt];
       });
     }
   }

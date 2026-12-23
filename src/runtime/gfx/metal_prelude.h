@@ -135,6 +135,17 @@ void r_color0(inout vec4 c) {
   return p;
 }
 
+// The prelude of a vertex shader's variant for instances drawn at once: an
+// input whose r_in has a w other than 0 reads one element for w instances.
+// Not in every vertex shader's: one that reads the instance id costs each
+// of its draws more, with instances or without.
+inline std::string MetalInstancedPrelude() {
+  std::string p = MetalShaderPrelude(hlsl::Stage::Vertex);
+  static const std::string by_vertex = "gl_VertexIndex * d.y";
+  p.replace(p.find(by_vertex), by_vertex.size(), "(d.w == 0 ? gl_VertexIndex : gl_InstanceIndex / d.w) * d.y");
+  return p;
+}
+
 // A vertex shader's capture variant (hlsl/capture_position.h): its
 // buffers' Metal indices (after the prelude's 0-3), and the definitions
 // that go between the prelude and the variant's GLSL.
