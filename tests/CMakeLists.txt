@@ -585,6 +585,17 @@ if(APPLE)
   set_tests_properties(metal_output_curve PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
+# metal_motion_blur_test: the motion blur (gfx/motion_blur.h) on the
+# GPU (skipped without a Metal device); macOS.
+if(APPLE)
+  add_executable(metal_motion_blur_test metal_motion_blur_test.mm)
+  set_source_files_properties(metal_motion_blur_test.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-std=c++20")
+  target_include_directories(metal_motion_blur_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+  target_link_libraries(metal_motion_blur_test PRIVATE "-framework Metal" "-framework Foundation")
+  add_test(NAME metal_motion_blur COMMAND metal_motion_blur_test)
+  set_tests_properties(metal_motion_blur PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 # metal_auto_hdr_test: automatic HDR (gfx/auto_hdr.h), its setting and
 # auto_hdr on the GPU against the curve written out (the GPU part skipped
 # without a Metal device); macOS.
