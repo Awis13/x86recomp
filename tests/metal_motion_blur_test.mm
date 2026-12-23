@@ -35,21 +35,18 @@ constexpr float kN = 0.1f, kF = 1500.0f;
 struct Gpu {
   id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
   id<MTLCommandQueue> q = [dev newCommandQueue];
-  id<MTLRenderPipelineState> pipe[3] = {};
-  static constexpr MTLPixelFormat kFormats[3] = {MTLPixelFormatRGBA16Float, MTLPixelFormatRG16Float,
-                                                 MTLPixelFormatBGRA8Unorm};
+  id<MTLRenderPipelineState> pipe[kBlurPipes] = {};
   double ms = 0;
 
   bool Make() {
     NSError* err = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:@(kMotionBlurMsl) options:nil error:&err];
     if (!lib) return std::fprintf(stderr, "%s\n", err.localizedDescription.UTF8String), false;
-    NSString* const names[3] = {@"blur_move_fs", @"blur_tile_fs", @"blur_fs"};
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < kBlurPipes; i++) {
       MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
-      pd.vertexFunction = [lib newFunctionWithName:@"blur_vs"];
-      pd.fragmentFunction = [lib newFunctionWithName:names[i]];
-      pd.colorAttachments[0].pixelFormat = kFormats[i];
+      pd.vertexFunction = [lib newFunctionWithName:@(kBlurFunctions[i][0])];
+      pd.fragmentFunction = [lib newFunctionWithName:@(kBlurFunctions[i][1])];
+      pd.colorAttachments[0].pixelFormat = i + 1 == kBlurPipes ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA16Float;
       pipe[i] = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
       if (!pipe[i]) return std::fprintf(stderr, "%s\n", err.localizedDescription.UTF8String), false;
     }
@@ -71,31 +68,54 @@ struct Gpu {
       return [dev newTextureWithDescriptor:td];
     };
     id<MTLTexture> src = tex(MTLPixelFormatBGRA8Unorm, w, h, false), depth = tex(MTLPixelFormatDepth32Float, w, h, false);
-    id<MTLTexture> move = tex(kFormats[0], w, h, true);
-    id<MTLTexture> tiles = tex(kFormats[1], (w + t - 1) / t, (h + t - 1) / t, true);
+    id<MTLTexture> move = tex(MTLPixelFormatRGBA16Float, (w + 1) / 2, (h + 1) / 2, true);
+    id<MTLTexture> tiles = tex(MTLPixelFormatRGBA16Float, (w + t - 1) / t, (h + t - 1) / t, true);
+    id<MTLTexture> near = tex(MTLPixelFormatRGBA16Float, (w + t - 1) / t, (h + t - 1) / t, true);
     id<MTLTexture> back = tex(MTLPixelFormatBGRA8Unorm, w, h, true);
     std::vector<float> d(metres.size());
     for (size_t i = 0; i < d.size(); i++) d[i] = StoredDepth(metres[i], kN, kF, p.reversed != 0);
     const MTLRegion all = MTLRegionMake2D(0, 0, w, h);
     [src replaceRegion:all mipmapLevel:0 withBytes:in.data() bytesPerRow:w * 4];
+    [back replaceRegion:all mipmapLevel:0 withBytes:in.data() bytesPerRow:w * 4];
     [depth replaceRegion:all mipmapLevel:0 withBytes:d.data() bytesPerRow:w * 4];
-    id<MTLTexture> const to[3] = {move, tiles, back};
-    id<MTLTexture> const from[3][3] = {{depth}, {move}, {src, move, tiles}};
     for (int turn = 0; turn < (w > 1000 ? 20 : 1); turn++) {  // (the clock comes up first)
       id<MTLCommandBuffer> cb = [q commandBuffer];
-      for (int i = 0; i < 3; i++) {
+      const auto begin = [&](id<MTLTexture> to, int i, id<MTLTexture> from) {
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
-        rp.colorAttachments[0].texture = to[i];
-        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rp.colorAttachments[0].texture = to;
+        rp.colorAttachments[0].loadAction = i + 1 == kBlurPipes ? MTLLoadActionLoad : MTLLoadActionDontCare;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
         [e setRenderPipelineState:pipe[i]];
-        for (NSUInteger k = 0; k < 3 && from[i][k]; k++) [e setFragmentTexture:from[i][k] atIndex:k];
+        [e setFragmentTexture:from atIndex:0];
+        [e setVertexBytes:&p length:sizeof p atIndex:0];
         [e setFragmentBytes:&p length:sizeof p atIndex:0];
-        if (i == 0) [e setFragmentBytes:movers.data() length:movers.size() * sizeof(BlurMover) atIndex:1];
-        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-        [e endEncoding];
+        return e;
+      };
+      id<MTLRenderCommandEncoder> e = begin(move, 0, depth);
+      [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      if (p.movers > 0) {
+        [e setRenderPipelineState:pipe[1]];
+        [e setVertexBytes:movers.data() length:movers.size() * sizeof(BlurMover) atIndex:1];
+        [e setFragmentBytes:movers.data() length:movers.size() * sizeof(BlurMover) atIndex:1];
+        [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:NSUInteger(p.movers)];
       }
+      [e endEncoding];
+      e = begin(tiles, 2, move);
+      [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      [e endEncoding];
+      e = begin(near, 3, tiles);
+      [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      [e endEncoding];
+      e = begin(back, 4, src);
+      [e setVertexTexture:near atIndex:0];
+      [e setFragmentTexture:move atIndex:1];
+      [e setFragmentTexture:depth atIndex:2];
+      [e drawPrimitives:MTLPrimitiveTypeTriangleStrip
+            vertexStart:0
+            vertexCount:4
+          instanceCount:near.width * near.height];
+      [e endEncoding];
       [cb commit];
       [cb waitUntilCompleted];
       ms = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
@@ -135,6 +155,10 @@ BlurMover Box(float x0, float x1, float z, float side, bool still, bool reversed
   b.box[15] = 1;
   for (int i = 0; i < 4; i++) b.m[i * 5] = 1;
   b.m[12] = side;
+  b.rect[0] = std::max(x0, -1.0f);
+  b.rect[1] = -1;
+  b.rect[2] = std::min(x1, 1.0f);
+  b.rect[3] = 1;
   b.still = still;
   return b;
 }
@@ -164,6 +188,16 @@ int main() {
       };
       Check(in(96.1, 50.9, 11.9) && in(101.9, 49.1, 10.1), "in the box");
       Check(!in(95.9, 50, 11) && !in(102.1, 50, 11) && !in(100, 51.1, 11) && !in(100, 50, 9.9), "beside the box");
+      // Where it is on the screen: 1 there is 200 m here, and w is 1.
+      const double vp[16] = {0.005, 0, 0, 0, 0, 0.005, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+      float rect[4];
+      BoxRect(b, vp, rect);
+      Check(std::fabs(rect[0] - 0.48f) < 1e-4f && std::fabs(rect[1] - 0.245f) < 1e-4f && std::fabs(rect[2] - 0.51f) < 1e-4f &&
+                std::fabs(rect[3] - 0.255f) < 1e-4f,
+            "the box on the screen");
+      const double behind[16] = {0.005, 0, 0, 0, 0, 0.005, 0, 0.02, 0, 0, 1, 0, 0, 0, 0, -1};
+      BoxRect(b, behind, rect);
+      Check(rect[0] == -1 && rect[1] == -1 && rect[2] == 1 && rect[3] == 1, "all of the screen for one partly behind");
       b.hi[1] = b.lo[1];
       Check(!WorldToBox(b, m), "a box without a size");
     }

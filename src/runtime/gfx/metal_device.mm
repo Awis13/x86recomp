@@ -5921,15 +5921,11 @@ void main() {
         for (int i = 0; i < 16; i++) o.box[i] = float(m[i]);
         Mul4(inv, then, m);
         for (int i = 0; i < 16; i++) o.m[i] = float(m[i]);
+        BoxRect(b, vp_cur_, o.rect);
         o.still = still ? 1.0f : 0.0f;
         moving_ |= !still;
       }
     p.movers = float(n);
-  }
-
-  // What each pass of the motion blur draws into.
-  MTLPixelFormat BlurFormat(int pass) const {
-    return pass == 0 ? MTLPixelFormatRGBA16Float : pass == 1 ? MTLPixelFormatRG16Float : backbuffer_.pixelFormat;
   }
 
   // Motion blur (motion_blur.h) on the finished scene in the back buffer,
@@ -5957,19 +5953,18 @@ void main() {
     moving_ = false;
     BlurMovers(p, movers.data());
     if (!moving_ && !(MotionBlurReach(p) * p.shutter > 0.75f)) return;
-    if (!blur_pipe_[2]) {
+    if (!blur_pipe_[kBlurPipes - 1]) {
       NSError* err = nil;
       id<MTLLibrary> lib = [dev_ newLibraryWithSource:@(kMotionBlurMsl) options:nil error:&err];
-      NSString* const names[3] = {@"blur_move_fs", @"blur_tile_fs", @"blur_fs"};
-      for (int i = 0; i < 3 && lib; i++) {
+      for (int i = 0; i < kBlurPipes && lib; i++) {
         MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
-        pd.vertexFunction = [lib newFunctionWithName:@"blur_vs"];
-        pd.fragmentFunction = [lib newFunctionWithName:names[i]];
-        pd.colorAttachments[0].pixelFormat = BlurFormat(i);
+        pd.vertexFunction = [lib newFunctionWithName:@(kBlurFunctions[i][0])];
+        pd.fragmentFunction = [lib newFunctionWithName:@(kBlurFunctions[i][1])];
+        pd.colorAttachments[0].pixelFormat = i + 1 == kBlurPipes ? backbuffer_.pixelFormat : MTLPixelFormatRGBA16Float;
         blur_pipe_[i] = [dev_ newRenderPipelineStateWithDescriptor:pd error:&err];
         if (!blur_pipe_[i]) break;
       }
-      if (!blur_pipe_[2]) {
+      if (!blur_pipe_[kBlurPipes - 1]) {
         blur_failed_ = true;
         WarnF("gfx: motion blur: %s: not shown\n", err ? err.localizedDescription.UTF8String : "no pipeline");
         return;
@@ -5983,44 +5978,72 @@ void main() {
     }
     const NSUInteger w = backbuffer_.width, h = backbuffer_.height, tile = NSUInteger(p.tile);
     if (!blur_tex_[0] || blur_tex_[0].width != w || blur_tex_[0].height != h) {
-      for (int i = 0; i < 3; i++) {
+      // The scene's copy, the motion at half its size, the tiles and those
+      // with their neighbours.
+      const NSUInteger wide[4] = {w, (w + 1) / 2, (w + tile - 1) / tile, (w + tile - 1) / tile};
+      const NSUInteger high[4] = {h, (h + 1) / 2, (h + tile - 1) / tile, (h + tile - 1) / tile};
+      for (int i = 0; i < 4; i++) {
         if (blur_tex_[i]) Keep(blur_tex_[i]);
-        MTLTextureDescriptor* td =
-            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:BlurFormat(i ? i - 1 : 2)
-                                                               width:i == 2 ? (w + tile - 1) / tile : w
-                                                              height:i == 2 ? (h + tile - 1) / tile : h
-                                                           mipmapped:NO];
+        MTLTextureDescriptor* td = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:i ? MTLPixelFormatRGBA16Float : backbuffer_.pixelFormat
+                                         width:wide[i]
+                                        height:high[i]
+                                     mipmapped:NO];
         td.storageMode = MTLStorageModePrivate;
         td.usage = MTLTextureUsageShaderRead | (i ? MTLTextureUsageRenderTarget : 0);
         blur_tex_[i] = [dev_ newTextureWithDescriptor:td];
       }
-      if (!blur_tex_[0] || !blur_tex_[1] || !blur_tex_[2]) {
+      if (!blur_tex_[0] || !blur_tex_[1] || !blur_tex_[2] || !blur_tex_[3]) {
         blur_tex_[0] = nil;
         return;
       }
     }
     __unsafe_unretained id<MTLTexture> back = backbuffer_, src = blur_tex_[0], move = blur_tex_[1],
-                                       tiles = blur_tex_[2], depth = scene_depth_;
+                                       tiles = blur_tex_[2], near = blur_tex_[3], depth = scene_depth_;
     Rec([=, this] {
       id<MTLBlitCommandEncoder> bl = TimedBlit(cmd_, "motion blur copy");
       [bl copyFromTexture:back toTexture:src];
       [bl endEncoding];
-      __unsafe_unretained id<MTLTexture> const to[3] = {move, tiles, back};
-      __unsafe_unretained id<MTLTexture> const from[3][3] = {{depth}, {move}, {src, move, tiles}};
-      static constexpr const char* kNames[3] = {"motion blur: motion", "motion blur: tiles", "motion blur"};
-      for (int i = 0; i < 3; i++) {
+      // (The last one leaves the tiles where nothing moves as they are.)
+      const auto begin = [&](id<MTLTexture> to, int pipe, MTLLoadAction load, const char* name) {
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
-        rp.colorAttachments[0].texture = to[i];
-        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rp.colorAttachments[0].texture = to;
+        rp.colorAttachments[0].loadAction = load;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> e = TimedRender(cmd_, rp, kNames[i]);
-        [e setRenderPipelineState:blur_pipe_[i]];
-        for (NSUInteger t = 0; t < 3 && from[i][t]; t++) [e setFragmentTexture:from[i][t] atIndex:t];
+        id<MTLRenderCommandEncoder> e = TimedRender(cmd_, rp, name);
+        [e setRenderPipelineState:blur_pipe_[pipe]];
+        [e setVertexBytes:&p length:sizeof p atIndex:0];
         [e setFragmentBytes:&p length:sizeof p atIndex:0];
-        if (i == 0) [e setFragmentBytes:movers.data() length:sizeof movers atIndex:1];
-        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-        [e endEncoding];
+        return e;
+      };
+      id<MTLRenderCommandEncoder> e = begin(move, 0, MTLLoadActionDontCare, "motion blur: motion");
+      [e setFragmentTexture:depth atIndex:0];
+      [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      if (p.movers > 0) {
+        [e setRenderPipelineState:blur_pipe_[1]];
+        [e setVertexBytes:movers.data() length:sizeof movers atIndex:1];
+        [e setFragmentBytes:movers.data() length:sizeof movers atIndex:1];
+        [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:NSUInteger(p.movers)];
       }
+      [e endEncoding];
+      e = begin(tiles, 2, MTLLoadActionDontCare, "motion blur: tiles");
+      [e setFragmentTexture:move atIndex:0];
+      [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      [e endEncoding];
+      e = begin(near, 3, MTLLoadActionDontCare, "motion blur: tiles around");
+      [e setFragmentTexture:tiles atIndex:0];
+      [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      [e endEncoding];
+      e = begin(back, 4, MTLLoadActionLoad, "motion blur");
+      [e setVertexTexture:near atIndex:0];
+      [e setFragmentTexture:src atIndex:0];
+      [e setFragmentTexture:move atIndex:1];
+      [e setFragmentTexture:depth atIndex:2];
+      [e drawPrimitives:MTLPrimitiveTypeTriangleStrip
+            vertexStart:0
+            vertexCount:4
+          instanceCount:near.width * near.height];
+      [e endEncoding];
     });
   }
 
@@ -9923,8 +9946,8 @@ void main() {
   double blur_time_ = 0, blur_frame_ = 1.0 / 60;  // the last MotionBlur, and a frame's length, smoothed
   bool blur_failed_ = false, blur_said_ = false, moving_ = false;  // moving_: BlurMovers found one
   std::vector<SceneMover> movers_;                                  // SetSceneMovers
-  id<MTLRenderPipelineState> blur_pipe_[3] = {};  // motion, tiles, blur
-  id<MTLTexture> blur_tex_[3] = {};  // its copy of the scene, the motion, the tiles
+  id<MTLRenderPipelineState> blur_pipe_[kBlurPipes] = {};
+  id<MTLTexture> blur_tex_[4] = {};  // its copy of the scene, the motion, the tiles, those with their neighbours
   OutputCurve output_curve_;  // RECOMP_OUTPUT_CURVE
   DepthClearOptions depth_clear_;  // RECOMP_SKIP_CLEARED_DEPTH_COPY, RECOMP_DEPTH_ONLY_CLEAR
   AutoHdr hdr_;               // RECOMP_HDR

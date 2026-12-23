@@ -12,17 +12,23 @@
 // frame at 30 frames a second, and never more than 1% of the picture's width,
 // which is what keeps signs and cars readable in a fast turn.
 //
-// Three passes:
+// Four passes, the first at half the picture's width and height:
 //   blur_move_fs  how far each pixel moves while the shutter is open: from
-//                 its depth and the two frames' cameras; in a mover's box
-//                 (SceneMover, device.h: a vehicle) with the mover's own
-//                 motion; in a `still` one (the player, the car being driven)
-//                 none, while the road beside it streaks;
-//   blur_tile_fs  the longest motion in each tile;
-//   blur_fs       the scene along each pixel's own motion, then what is in
-//                 front of it and moves across it (so a passing car's edge is
-//                 as soft as the rest of it). What stands still on the screen
-//                 gives no ghost beside it.
+//                 its depth and the two frames' cameras; then, over that and
+//                 only where it is on the screen, blur_box_fs for each
+//                 mover's box (SceneMover, device.h: a vehicle) with the
+//                 mover's own motion, or none in a `still` one (the player,
+//                 the car being driven), while the road beside it streaks;
+//   blur_tile_fs  the longest motion in each tile, how much it varies and how
+//                 near the nearest of it is;
+//   blur_near_fs  the same with the tiles around it;
+//   blur_fs       only the tiles where something moves: the scene along each
+//                 pixel's own motion, then what is in front of it and moves
+//                 across it (so a passing car's edge is as soft as the rest
+//                 of it). What stands still on the screen gives no ghost
+//                 beside it. Where everything around moves alike, or nothing
+//                 around is nearer, there is no edge to look for, and it is
+//                 just the first of these.
 
 #include <algorithm>
 #include <cmath>
@@ -49,17 +55,18 @@ static_assert(sizeof(MotionBlurParams) == 96);
 struct BlurMover {  // (MSL: BlurMover)
   float box[16];  // clip space (the depth as stored) to the box, -1..1 in it
   float m[16];    // like MotionBlurParams::m, for what is in the box
+  float rect[4];  // where the box is on the screen: left, bottom, right, top, -1..1
   float still, pad[3];
 };
-static_assert(sizeof(BlurMover) == 144);
+static_assert(sizeof(BlurMover) == 160);
 
 // The strength asked for as the share of a frame of `frame` seconds.
 inline float BlurShutter(float strength, double frame) {
   return std::min(1.0f, strength * float(1.0 / 600 / frame));
 }
 
-// Tiles as large as the furthest a streak reaches to either side.
-inline float BlurTile(float width) { return std::max(8.0f, std::ceil(width * kBlurMost * 0.5f)); }
+// Tiles as large as the furthest a streak reaches to either side, even.
+inline float BlurTile(float width) { return std::max(8.0f, 2.0f * std::ceil(width * kBlurMost * 0.25f)); }
 
 // The depth value stored for a point z metres into the scene.
 inline float StoredDepth(float z, float n, float f, bool reversed) {
@@ -96,6 +103,29 @@ inline bool BlurPoint(const float* m, const float v[4], float out[2]) {
   return true;
 }
 
+// Where a mover's box is on the screen, for BlurMover::rect; all of the screen
+// when some of it is behind the camera.
+inline void BoxRect(const SceneMover& b, const double vp[16], float rect[4]) {
+  float m[16];
+  for (int i = 0; i < 16; i++) m[i] = float(vp[i]);
+  rect[0] = rect[1] = 1;
+  rect[2] = rect[3] = -1;
+  for (int c = 0; c < 8; c++) {
+    float v[4] = {b.at[0], b.at[1], b.at[2], 1}, o[2];
+    for (int i = 0; i < 3; i++)
+      for (int r = 0; r < 3; r++) v[r] += b.axis[i][r] * (c >> i & 1 ? b.hi[i] : b.lo[i]);
+    if (!BlurPoint(m, v, o)) {
+      rect[0] = rect[1] = -1;
+      rect[2] = rect[3] = 1;
+      return;
+    }
+    for (int i = 0; i < 2; i++) {
+      rect[i] = std::max(-1.0f, std::min(rect[i], o[i]));
+      rect[2 + i] = std::min(1.0f, std::max(rect[2 + i], o[i]));
+    }
+  }
+}
+
 // The furthest any of nine points of the screen moved since the last frame,
 // in pixels, 3 m from the camera and far away: under a pixel there is no blur
 // to draw.
@@ -113,6 +143,15 @@ inline float MotionBlurReach(const MotionBlurParams& p) {
   return most;
 }
 
+// The passes' functions, in the order they are drawn; blur_box is drawn over
+// blur_move, in the same pass.
+inline constexpr int kBlurPipes = 5;
+inline constexpr const char* kBlurFunctions[kBlurPipes][2] = {{"blur_vs", "blur_move_fs"},
+                                                              {"blur_box_vs", "blur_box_fs"},
+                                                              {"blur_vs", "blur_tile_fs"},
+                                                              {"blur_vs", "blur_near_fs"},
+                                                              {"blur_tile_vs", "blur_fs"}};
+
 // A library of its own: only made when the blur is on.
 inline constexpr const char kMotionBlurMsl[] = R"(
 #include <metal_stdlib>
@@ -124,9 +163,9 @@ struct MotionBlurParams {
   float near_plane, far_plane;
   float shutter, reversed, tile, movers;
 };
-struct BlurMover { float4x4 box; float4x4 m; float still, pad0, pad1, pad2; };
+struct BlurMover { float4x4 box; float4x4 m; float4 rect; float still, pad0, pad1, pad2; };
 constant float kMost = 0.01;
-constant int kOwnTaps = 8, kOverTaps = 6;
+constant int kOwnTaps = 8, kOverTaps = 6;  // at the most: a tap for each two pixels
 
 vertex BlurOut blur_vs(uint vid [[vertex_id]]) {
   float2 t = float2((vid << 1) & 2, vid & 2);
@@ -146,92 +185,164 @@ static float metres(float d, constant MotionBlurParams& p) {
 
 // The motion in pixels while the shutter is open, kMost at the most, and how
 // far away the pixel is.
-fragment half4 blur_move_fs(BlurOut in [[stage_in]], depth2d<float> depth [[texture(0)]],
-                             constant MotionBlurParams& p [[buffer(0)]],
-                             constant BlurMover* movers [[buffer(1)]]) {
-  constexpr sampler exact(filter::nearest, address::clamp_to_edge);
-  const float d = depth.sample(exact, in.uv);
-  const float4 at = float4(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0, d, 1.0);
-  const half4 none = half4(0.0, 0.0, half(metres(d, p)), 0.0);
-  float4 prev = p.m * at;
-  for (int i = 0; i < int(p.movers); i++) {
-    const float4 q = movers[i].box * at;
-    if (any(abs(q.xyz) > abs(q.w))) continue;
-    if (movers[i].still != 0.0) return none;
-    prev = movers[i].m * at;
-    break;
-  }
-  if (!(prev.w > 1e-6)) return none;
-  float2 v = (at.xy - prev.xy / prev.w) * float2(0.5, -0.5) * p.size * p.shutter;
-  const float len = length(v), most = kMost * p.size.x;
-  return half4(half2(len > most ? v * (most / len) : v), none.zw);
-}
-
-fragment float2 blur_tile_fs(BlurOut in [[stage_in]], texture2d<float> move [[texture(0)]],
-                             constant MotionBlurParams& p [[buffer(0)]]) {
-  const uint2 end = uint2(move.get_width(), move.get_height()), from = uint2(in.pos.xy) * uint(p.tile);
+static half4 moved(float4 at, float4 prev, constant MotionBlurParams& p) {
   float2 v = 0.0;
-  for (uint y = 0; y < uint(p.tile); y += 2)
-    for (uint x = 0; x < uint(p.tile); x += 2) {
-      // (Every other pixel, the odd rows a step to the side.)
-      const float2 o = move.read(min(from + uint2(x + (y >> 1 & 1), y), end - 1)).xy;
-      if (dot(o, o) > dot(v, v)) v = o;
-    }
-  return v;
+  if (prev.w > 1e-6) v = (at.xy - prev.xy / prev.w) * float2(0.5, -0.5) * p.size * p.shutter;
+  const float len = length(v), most = kMost * p.size.x;
+  return half4(half2(len > most ? v * (most / len) : v), half(metres(at.z, p)), 0.0);
 }
 
-fragment float4 blur_fs(BlurOut in [[stage_in]], texture2d<float> scene [[texture(0)]],
-                        texture2d<float> move [[texture(1)]], texture2d<float> tiles [[texture(2)]],
+static float4 clip(float2 uv, depth2d<float> depth) {
+  constexpr sampler exact(filter::nearest, address::clamp_to_edge);
+  return float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth.sample(exact, uv), 1.0);
+}
+
+fragment half4 blur_move_fs(BlurOut in [[stage_in]], depth2d<float> depth [[texture(0)]],
+                            constant MotionBlurParams& p [[buffer(0)]]) {
+  const float4 at = clip(in.uv, depth);
+  return moved(at, p.m * at, p);
+}
+
+struct BoxOut { float4 pos [[position]]; float2 uv; uint box [[flat]]; };
+
+// The movers' boxes, the first last: where two meet it is the first's.
+vertex BoxOut blur_box_vs(uint vid [[vertex_id]], uint i [[instance_id]], constant MotionBlurParams& p [[buffer(0)]],
+                          constant BlurMover* movers [[buffer(1)]]) {
+  BoxOut o;
+  o.box = uint(p.movers) - 1 - i;
+  const float4 r = movers[o.box].rect;
+  o.pos = float4(vid & 1 ? r.z : r.x, vid & 2 ? r.w : r.y, 0.0, 1.0);
+  o.uv = o.pos.xy * float2(0.5, -0.5) + 0.5;
+  return o;
+}
+
+fragment half4 blur_box_fs(BoxOut in [[stage_in]], depth2d<float> depth [[texture(0)]],
+                           constant MotionBlurParams& p [[buffer(0)]], constant BlurMover* movers [[buffer(1)]]) {
+  const float4 at = clip(in.uv, depth);
+  constant BlurMover& b = movers[in.box];
+  const float4 q = b.box * at;
+  if (any(abs(q.xyz) > abs(q.w))) discard_fragment();
+  if (b.still != 0.0) return half4(0.0, 0.0, half(metres(at.z, p)), 0.0);
+  return moved(at, b.m * at, p);
+}
+
+fragment half4 blur_tile_fs(BlurOut in [[stage_in]], texture2d<half> move [[texture(0)]],
+                            constant MotionBlurParams& p [[buffer(0)]]) {
+  const uint n = uint(p.tile) / 2;
+  const uint2 end = uint2(move.get_width(), move.get_height()) - 1, from = uint2(in.pos.xy) * n;
+  half2 v = 0.0, lo = HALF_MAX, hi = -HALF_MAX;
+  half nearest = HALF_MAX;
+  for (uint y = 0; y < n; y++)
+    for (uint x = y & 1; x < n; x += 2) {
+      // (Every other pixel, the odd rows a step to the side.)
+      const half3 at = move.read(min(from + uint2(x, y), end)).xyz;
+      const half2 o = at.xy;
+      if (dot(o, o) > dot(v, v)) v = o;
+      lo = min(lo, o);
+      hi = max(hi, o);
+      nearest = min(nearest, at.z);
+    }
+  return half4(v, length(hi - lo), nearest);
+}
+
+fragment half4 blur_near_fs(BlurOut in [[stage_in]], texture2d<half> tiles [[texture(0)]]) {
+  const int2 tile = int2(in.pos.xy), last = int2(tiles.get_width(), tiles.get_height()) - 1;
+  half4 t[9];
+  half2 far = 0.0;
+  half nearest = HALF_MAX;
+  for (int i = 0; i < 9; i++) {
+    t[i] = tiles.read(uint2(clamp(tile + int2(i % 3, i / 3) - 1, int2(0), last)));
+    nearest = min(nearest, t[i].w);
+    if (dot(t[i].xy, t[i].xy) > dot(far, far)) far = t[i].xy;
+  }
+  half varies = 0.0;
+  for (int i = 0; i < 9; i++) varies = max(varies, length(t[i].xy - far) + t[i].z);
+  return half4(far, varies, nearest);
+}
+
+struct TileOut { float4 pos [[position]]; float4 near [[flat]]; };
+
+// A square for each tile, none where nothing around it moves.
+vertex TileOut blur_tile_vs(uint vid [[vertex_id]], uint i [[instance_id]], texture2d<float> near [[texture(0)]],
+                            constant MotionBlurParams& p [[buffer(0)]]) {
+  const uint2 tile = uint2(i % near.get_width(), i / near.get_width());
+  TileOut o;
+  o.near = near.read(tile);
+  const float2 at = min((float2(tile) + float2(vid & 1, vid >> 1)) * p.tile / p.size, 1.0);
+  o.pos = length(o.near.xy) < 0.75 ? float4(-2.0, -2.0, 0.0, 1.0) : float4(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, 0.0, 1.0);
+  return o;
+}
+
+// The scene along one motion, nothing left out.
+static half3 along(texture2d<half> scene, float2 uv, float2 v, float turn, half3 c, constant MotionBlurParams& p) {
+  constexpr sampler smooth(filter::linear, address::clamp_to_edge);
+  const float own = length(v);
+  if (own < 0.75) return c;
+  const int taps = clamp(int(own * 0.5) + 2, 3, kOwnTaps);
+  const float2 step = v / (float(taps) * p.size), from = uv + step * (turn - 0.5 * float(taps));
+  for (int i = 0; i < taps; i++) c += scene.sample(smooth, from + step * float(i)).rgb;
+  return c / half(taps + 1);
+}
+
+fragment half4 blur_fs(TileOut in [[stage_in]], texture2d<half> scene [[texture(0)]],
+                        texture2d<float> move [[texture(1)]], depth2d<float> depth [[texture(2)]],
                         constant MotionBlurParams& p [[buffer(0)]]) {
   constexpr sampler smooth(filter::linear, address::clamp_to_edge);
   constexpr sampler exact(filter::nearest, address::clamp_to_edge);
-  const uint2 px = uint2(in.pos.xy);
-  const float4 here = scene.read(px);
-  const int2 tile = int2(px / uint(p.tile)), last = int2(tiles.get_width(), tiles.get_height()) - 1;
-  float2 far = 0.0;
-  for (int y = -1; y <= 1; y++)
-    for (int x = -1; x <= 1; x++) {
-      const float2 o = tiles.read(uint2(clamp(tile + int2(x, y), int2(0), last))).xy;
-      if (dot(o, o) > dot(far, far)) far = o;
+  const float2 uv = in.pos.xy / p.size, far = in.near.xy;
+  const half4 here = scene.read(uint2(in.pos.xy));
+  const float turn = grain(in.pos.xy);
+  if (in.near.z < 1.0) return half4(along(scene, uv, move.sample(smooth, uv).xy, turn, here.rgb, p), here.a);
+  // Its own motion: of the four around it, the one as far away as it is.
+  const float z = metres(depth.sample(exact, uv), p);
+  const int2 last = int2(move.get_width(), move.get_height()) - 1, from = int2(floor(in.pos.xy * 0.5 - 0.5));
+  float3 self = 0.0;
+  float least = INFINITY;
+  for (int i = 0; i < 4; i++) {
+    const float3 o = move.read(uint2(clamp(from + int2(i & 1, i >> 1), int2(0), last))).xyz;
+    if (abs(o.z - z) < least) {
+      least = abs(o.z - z);
+      self = o;
     }
-  const float reach = length(far);
-  if (reach < 0.75) return here;
-  const float3 self = move.read(px).xyz;
+  }
   const float2 v = self.xy;
-  const float own = length(v), z = self.z, turn = grain(in.pos.xy);
-  float3 c = here.rgb;
+  if (in.near.w > 0.95 * z) return half4(along(scene, uv, v, turn, here.rgb, p), here.a);
+  const float own = length(v), reach = length(far);
+  half3 c = here.rgb;
   // Along its own motion; not what is in front of it and moves less.
   if (own >= 0.75) {
+    const int taps = clamp(int(own * 0.5) + 2, 3, kOwnTaps);
     float n = 1.0;
-    for (int i = 0; i < kOwnTaps; i++) {
-      const float t = (float(i) + turn) / float(kOwnTaps) - 0.5;
-      const float2 at = in.uv + v * t / p.size;
+    for (int i = 0; i < taps; i++) {
+      const float t = (float(i) + turn) / float(taps) - 0.5;
+      const float2 at = uv + v * t / p.size;
       if (any(at < 0.0) || any(at > 1.0)) continue;
       const float3 there = move.sample(exact, at).xyz;
       const float behind = saturate(2.0 - (z - there.z) / (0.05 * z));
       const float w = max(behind, saturate(length(there.xy) - abs(t) * own + 0.5));
-      c += scene.sample(smooth, at).rgb * w;
+      c += scene.sample(smooth, at).rgb * half(w);
       n += w;
     }
-    c /= n;
+    c /= half(n);
   }
   // What is nearer and passes over it, as much of the time as it does.
   if (length(far - v) >= 0.75) {
-    float3 over = 0.0;
+    const int taps = clamp(int(reach * 0.5) + 2, 3, kOverTaps);
+    half3 over = 0.0;
     float share = 0.0;
-    for (int i = 0; i < kOverTaps; i++) {
-      const float t = (float(i) + turn) / float(kOverTaps) - 0.5;
-      const float2 at = in.uv + far * t / p.size;
+    for (int i = 0; i < taps; i++) {
+      const float t = (float(i) + turn) / float(taps) - 0.5;
+      const float2 at = uv + far * t / p.size;
       if (any(at < 0.0) || any(at > 1.0)) continue;
       const float3 there = move.sample(exact, at).xyz;
       const float front = saturate((z - there.z) / (0.05 * z) - 1.0);
       const float w = front * saturate(length(there.xy) - abs(t) * reach + 0.5);
-      over += scene.sample(smooth, at).rgb * w;
+      over += scene.sample(smooth, at).rgb * half(w);
       share += w;
     }
-    c = (over + c * (float(kOverTaps) - share)) / float(kOverTaps);
+    c = (over + c * half(float(taps) - share)) / half(taps);
   }
-  return float4(c, here.a);
+  return half4(c, here.a);
 }
 )";
 
