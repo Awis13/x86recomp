@@ -7348,6 +7348,9 @@ void main() {
       if (pt) ReportPassTimes(pt, t, serial, presented);
       if (t > 0) gpu_ns->fetch_add(uint64_t(t * 1e9));
       if (presented) gpu_frames->fetch_add(1);
+      if (render_cb.status == MTLCommandBufferStatusError)
+        std::fprintf(stderr, "gfx: command buffer failed: %s\n",
+                     render_cb.error.localizedDescription.UTF8String);
       if (cb.status == MTLCommandBufferStatusError)
         std::fprintf(stderr, "gfx: command buffer failed: %s\n",
                      cb.error.localizedDescription.UTF8String);
