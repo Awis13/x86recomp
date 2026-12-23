@@ -7160,7 +7160,8 @@ void main() {
     WaitForFrameSlot(serial_ + 1, vsync_);
     if (wait_t0) {
       const uint64_t got = NowNs();
-      const uint64_t waited = got - wait_t0;
+      // (Low latency waits in Present() already, for the frame begun here.)
+      const uint64_t waited = got - wait_t0 + pace_wait_ns_.exchange(0, std::memory_order_relaxed);
       if (perf_) pc_.slot_wait_ns += waited;
       if (frame_log_) {
         FrameLogCounts& c = frame_log_counts_;
@@ -10218,7 +10219,7 @@ void main() {
   // 2. Under vsync, when frames finish with ample headroom, apply an adaptive
   //    just-in-time start delay anchored to hardware presentation timestamps.
   void PaceAfterPresent(uint64_t submitted_serial, bool vsync_now) {
-    const uint64_t wait_t0 = perf_.load(std::memory_order_relaxed) ? NowNs() : 0;
+    const uint64_t wait_t0 = perf_.load(std::memory_order_relaxed) || frame_log_ ? NowNs() : 0;
     WaitForFrameSlot(submitted_serial + 1, vsync_now);
     if (UseDisplayPace(vsync_now)) {
       double last_pt = 0.0, refresh_s = 0.0, peak_work = 0.0;
@@ -10250,13 +10251,11 @@ void main() {
       }
     }
     last_pace_return_t_.store(CACurrentMediaTime(), std::memory_order_relaxed);
-    if (wait_t0) {
-      std::lock_guard<std::recursive_mutex> l(mu_);
-      if (perf_) pc_.slot_wait_ns += NowNs() - wait_t0;
-    }
+    if (wait_t0) pace_wait_ns_.fetch_add(NowNs() - wait_t0, std::memory_order_relaxed);
   }
 
   FramePaceOptions pace_opts_;
+  std::atomic<uint64_t> pace_wait_ns_{0};  // PaceAfterPresent's time, for the next BeginFrame to count
   bool frame_drawable_ = false; // encoding thread: this frame showed a drawable
   id<MTLCommandBuffer> split_upload_cb_ = nil;  // encoding thread: committed before nextDrawable
   id<MTLCommandBuffer> split_render_cb_ = nil;  // encoding thread: committed before nextDrawable
