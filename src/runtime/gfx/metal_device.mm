@@ -105,6 +105,7 @@
 #include "runtime/gfx/shader_jobs.h"
 #include "runtime/gfx/target_size.h"
 #include "runtime/achievements.h"
+#include "runtime/present_layers.h"
 #include "runtime/log.h"
 
 // RECOMP_DISPLAY_LINK=1 (macOS 14+): the display hands out each drawable
@@ -302,6 +303,45 @@ vertex ClearOut clear_vs(uint vid [[vertex_id]], constant float4& p [[buffer(0)]
   return o;
 }
 fragment float4 clear_fs(constant float4& c [[buffer(0)]]) { return c; }
+// The dimmed frame under a port's layers (PresentDim): made small (p.xy one
+// texel of the target, in texture coordinates), blurred across and down
+// (p.xy one step), then laid over the frame.
+fragment float4 dim_small_fs(float4 pos [[position]], texture2d<float> tex [[texture(0)]],
+                             constant float4* p [[buffer(0)]]) {
+  constexpr sampler s(filter::linear, address::clamp_to_edge);
+  float3 c = 0.0;
+  for (int y = 0; y < 4; y++)
+    for (int x = 0; x < 4; x++)
+      c += tex.sample(s, (pos.xy + (float2(x, y) - 1.5) * 0.25) * p[0].xy, level(0)).rgb;
+  return float4(c / 16.0, 1.0);
+}
+fragment float4 dim_blur_fs(float4 pos [[position]], texture2d<float> tex [[texture(0)]],
+                            constant float4* p [[buffer(0)]]) {
+  constexpr sampler s(filter::linear, address::clamp_to_edge);
+  const float2 uv = pos.xy * p[0].zw;
+  float3 c = 0.0;
+  float sum = 0.0;
+  for (int i = -5; i <= 5; i++) {
+    const float w = exp(-float(i * i) / 6.125);
+    c += tex.sample(s, uv + float(i) * p[0].xy, level(0)).rgb * w;
+    sum += w;
+  }
+  return float4(c / sum, 1.0);
+}
+// p[0]: one over the target's size, the amount. p[1]: the ellipse left as
+// it is (centre, radii; none with a radius of 0).
+fragment float4 dim_over_fs(float4 pos [[position]], texture2d<float> tex [[texture(0)]],
+                            constant float4* p [[buffer(0)]]) {
+  constexpr sampler s(filter::linear, address::clamp_to_edge);
+  const float2 uv = pos.xy * p[0].xy;
+  float3 c = tex.sample(s, uv, level(0)).rgb;
+  c = mix(float3(dot(c, float3(0.299, 0.587, 0.114))), c, 0.6) * 0.92;
+  const float edge = length((uv - 0.5) * float2(1.25, 1.15));
+  c *= 1.0 - saturate((edge - 0.35) / 0.5) * (95.0 / 255.0);
+  float a = p[0].z;
+  if (p[1].z > 0.0 && p[1].w > 0.0) a *= smoothstep(0.98, 1.02, length((uv - p[1].xy) / p[1].zw));
+  return float4(c, a);
+}
 struct QuadOut { float4 pos [[position]]; float2 uv; };
 // A strip of four: r[0] the rectangle in clip space (x0, y0, x1, y1),
 // r[1] the source in texture coordinates, r[2].x the source level.
@@ -314,7 +354,7 @@ vertex QuadOut quad_vs(uint vid [[vertex_id]], constant float4* r [[buffer(0)]])
 }
 fragment float4 quad_fs(QuadOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
                         sampler s [[sampler(0)]], constant float4* r [[buffer(0)]]) {
-  return tex.sample(s, in.uv, level(r[2].x));
+  return tex.sample(s, in.uv, level(r[2].x)) * (1.0 - r[2].w);  // (r[2].w: DrawAlphaQuad's)
 }
 // quad_fs through output_curve (output_curve.h): r[2].y its mode, r[2].z
 // its exponent.
@@ -343,7 +383,7 @@ fragment float4 quad_alpha_hdr_fs(QuadOut in [[stage_in]], texture2d<float> tex 
                                   sampler s [[sampler(0)]], constant float4* r [[buffer(0)]]) {
   const float4 c = tex.sample(s, in.uv, level(r[2].x));
   const float3 straight = c.a > 0.0 ? c.rgb / c.a : float3(0.0);
-  return float4(srgb_to_linear(straight) * c.a, c.a);
+  return float4(srgb_to_linear(straight) * c.a, c.a) * (1.0 - r[2].w);
 }
 // A triangle over the whole target; uv 0..1 from the top left.
 struct TriOut { float4 pos [[position]]; float2 uv; };
@@ -1678,6 +1718,9 @@ class MetalDevice final : public Device {
       // buffer, D3D9's flip (a discarded back buffer's contents after
       // Present are undefined) instead of a full-size copy.
       __unsafe_unretained id<MTLTexture> shown = smaa ? front : back;
+      // (Where no composite dimmed the scene before the HUD.)
+      if (!dimmed_) Dim(shown, true, PresentDimNow());
+      dimmed_ = false;
       // Captured after FirstScene(), for the toast: the encode thread runs
       // later, when a later frame may already have set first_scene_.
       const bool scene = first_scene_;
@@ -5879,7 +5922,15 @@ void main() {
                                        back = backbuffer_;
     const int bw = bb_w_, bh = bb_h_;
     const int lw = int(low.width), lh = int(low.height);
-    if (upscaler_ == Upscaler::Smaa) {
+    // Under a port's dimmed frame hardly anything of the scene is seen sharp,
+    // at its full amount nothing: its anti-aliasing and scaling are left out,
+    // but for those that need every frame for their history.
+    const PresentDim dim = PresentDimNow();
+    const bool covered = dim.amount >= 0.3f && !dim_failed_;
+    const bool plain = covered && low != back && (upscaler_ == Upscaler::Smaa || upscaler_ == Upscaler::MetalFXSpatial);
+    if (plain && dim.amount >= 1 && !fog_frame_ && Dim(back, false, dim, low)) {
+      dimmed_ = true;
+    } else if (upscaler_ == Upscaler::Smaa && !plain) {
       SmaaEncode(low, back);
     } else if (upscaler_ == Upscaler::Taa && scene_depth_ && HaveCamera() && EnsureTaa()) {
       struct {  // taa_cs's TaaParams
@@ -5993,7 +6044,7 @@ void main() {
         [bl copyFromTexture:out toTexture:back];
         [bl endEncoding];
       });
-    } else if (upscaler_ == Upscaler::MetalFXSpatial && EnsureSpatial()) {
+    } else if (upscaler_ == Upscaler::MetalFXSpatial && !plain && EnsureSpatial()) {
       // SMAA at the internal resolution, then the spatial upscale.
       SmaaEncode(low, spatial_in_);
       __unsafe_unretained id<MTLTexture> in = spatial_in_, out = spatial_out_ ? spatial_out_ : back;
@@ -6023,11 +6074,89 @@ void main() {
       });
     }
     FogOver();
+    if (!dimmed_ && Dim(backbuffer_, false, dim)) dimmed_ = true;
     if (hdr_.on) {
       hdr_snap_ = true;
       Rec([=, this] { HdrSnapshot(back); });
     }
     BindTarget();  // the back buffer itself now
+  }
+
+  // The frame under a port's layers (PresentDim): `on` blurred, paler and
+  // darker towards the edges, by the amount asked for now; with `keep`, but
+  // for the ellipse. False, and nothing drawn, with an amount of 0. `from`:
+  // another texture that has the frame, for an amount of 1.
+  bool Dim(__unsafe_unretained id<MTLTexture> on, bool keep, const PresentDim& dim,
+           __unsafe_unretained id<MTLTexture> from = nil) {
+    if (!(dim.amount > 0) || dim_failed_ || !on) return false;
+    const NSUInteger w = on.width, h = on.height;
+    // A third of 1080 lines whatever the frame's size: the same blur.
+    const NSUInteger sh = std::min<NSUInteger>(360, h), sw = std::max<NSUInteger>(1, w * sh / h);
+    if (!dim_over_pipe_) {
+      auto pipe = [&](NSString* fs, MTLPixelFormat pf, bool blend) -> id<MTLRenderPipelineState> {
+        MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [internal_lib_ newFunctionWithName:@"tri_vs"];
+        pd.fragmentFunction = [internal_lib_ newFunctionWithName:fs];
+        pd.colorAttachments[0].pixelFormat = pf;
+        if (blend) {
+          pd.colorAttachments[0].blendingEnabled = YES;
+          pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+          pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+          pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+          pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+        }
+        NSError* err = nil;
+        id<MTLRenderPipelineState> made = [dev_ newRenderPipelineStateWithDescriptor:pd error:&err];
+        if (!made) WarnF("gfx: the dimmed frame: %s\n", err ? err.localizedDescription.UTF8String : "no pipeline");
+        return made;
+      };
+      dim_small_pipe_ = pipe(@"dim_small_fs", MTLPixelFormatBGRA8Unorm, false);
+      dim_blur_pipe_ = pipe(@"dim_blur_fs", MTLPixelFormatBGRA8Unorm, false);
+      dim_over_pipe_ = pipe(@"dim_over_fs", on.pixelFormat, true);
+      dim_whole_pipe_ = pipe(@"dim_over_fs", on.pixelFormat, false);
+      if (!dim_small_pipe_ || !dim_blur_pipe_ || !dim_over_pipe_ || !dim_whole_pipe_) {
+        dim_failed_ = true;
+        return false;
+      }
+    }
+    if (!dim_tex_[0] || dim_tex_[0].width != sw || dim_tex_[0].height != sh) {
+      for (__strong id<MTLTexture>& t : dim_tex_) {
+        Keep(t);
+        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:sw
+                                                                                     height:sh
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        td.storageMode = MTLStorageModePrivate;
+        t = [dev_ newTextureWithDescriptor:td];
+      }
+      if (!dim_tex_[0] || !dim_tex_[1]) return false;
+    }
+    __unsafe_unretained id<MTLTexture> a = dim_tex_[0], b = dim_tex_[1], src = from ? from : on;
+    const bool whole = dim.amount >= 1 && !keep;  // nothing of what is there stays
+    Rec([=, this] {
+      auto pass = [&](id<MTLTexture> to, id<MTLTexture> from, id<MTLRenderPipelineState> pipe, MTLLoadAction load,
+                      const std::array<float, 8>& p) {
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = to;
+        rp.colorAttachments[0].loadAction = load;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> e = TimedRender(cmd_, rp, "dim");
+        [e setRenderPipelineState:pipe];
+        [e setFragmentTexture:from atIndex:0];
+        [e setFragmentBytes:p.data() length:sizeof p atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e endEncoding];
+      };
+      const float tx = 1.0f / float(sw), ty = 1.0f / float(sh);
+      pass(a, src, dim_small_pipe_, MTLLoadActionDontCare, {tx, ty});
+      pass(b, a, dim_blur_pipe_, MTLLoadActionDontCare, {tx, 0, tx, ty});
+      pass(a, b, dim_blur_pipe_, MTLLoadActionDontCare, {0, ty, tx, ty});
+      pass(on, a, whole ? dim_whole_pipe_ : dim_over_pipe_, whole ? MTLLoadActionDontCare : MTLLoadActionLoad,
+           {1.0f / float(w), 1.0f / float(h), std::min(dim.amount, 1.0f), 0, dim.keep_x, dim.keep_y,
+            keep ? dim.keep_rx : 0, keep ? dim.keep_ry : 0});
+    });
+    return true;
   }
 
   // The volumetric fog (RtFog) over the finished scene in the back buffer,
@@ -8914,7 +9043,8 @@ void main() {
   }
 
   // Premultiplied RGBA on top of the frame (the achievement toast).
-  void DrawAlphaQuad(id<MTLRenderCommandEncoder> e, id<MTLTexture> src, float dw, float dh, const Rect& dr) {
+  void DrawAlphaQuad(id<MTLRenderCommandEncoder> e, id<MTLTexture> src, float dw, float dh, const Rect& dr,
+                     float alpha = 1) {
     PipeKey k;
     std::memset(&k, 0, sizeof k);
     k.vs = kQuadVs;
@@ -8927,7 +9057,7 @@ void main() {
     [e setRenderPipelineState:Pipeline(k)];
     const float r[12] = {float(dr.left) / dw * 2 - 1, 1 - float(dr.top) / dh * 2,
                          float(dr.right) / dw * 2 - 1, 1 - float(dr.bottom) / dh * 2,
-                         0, 0, 1, 1, 0, 0, 0, 0};
+                         0, 0, 1, 1, 0, 0, 0, 1 - alpha};
     [e setVertexBytes:r length:sizeof r atIndex:0];
     [e setFragmentBytes:r length:sizeof r atIndex:0];
     [e setFragmentTexture:src atIndex:0];
@@ -8972,6 +9102,38 @@ void main() {
       toast_serial_ = bm.serial;
     }
     DrawAlphaQuad(e, toast_tex_, float(pw), float(ph), Rect{bm.x, bm.y, bm.x + bm.width, bm.y + bm.height});
+  }
+
+  // The port's layers (present_layers.h) over the picture at `r`.
+  void DrawPresentLayers(id<MTLRenderCommandEncoder> e, int pw, int ph, const Rect& r) {
+    const PresentLayersFn fn = ::recomp::PresentLayers();
+    if (!fn) return;
+    PresentLayer layers[kPresentLayers];
+    const int n = std::min(fn(r.right - r.left, r.bottom - r.top, layers), kPresentLayers);
+    for (int i = 0; i < n; i++) {
+      const PresentLayer& l = layers[i];
+      if (!l.rgba || l.width <= 0 || l.height <= 0 || !(l.alpha > 0)) continue;
+      __strong id<MTLTexture>& tex = layer_tex_[i];
+      // A new texture for new pixels: a frame in flight may still read the old.
+      if (!tex || layer_serial_[i] != l.serial) {
+        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:NSUInteger(l.width)
+                                                                                     height:NSUInteger(l.height)
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> made = [dev_ newTextureWithDescriptor:td];
+        if (!made) continue;
+        [made replaceRegion:MTLRegionMake2D(0, 0, NSUInteger(l.width), NSUInteger(l.height))
+                mipmapLevel:0
+                  withBytes:l.rgba
+                bytesPerRow:NSUInteger(l.width) * 4];
+        tex = made;
+        layer_serial_[i] = l.serial;
+      }
+      const int x = r.left + l.x, y = r.top + l.y;
+      DrawAlphaQuad(e, tex, float(pw), float(ph), Rect{x, y, x + l.width, y + l.height}, std::min(l.alpha, 1.0f));
+    }
   }
 
   // On the encoding thread: the front buffer (bw x bh) to the window,
@@ -9051,6 +9213,7 @@ void main() {
     int lw = 0, lh = 0;
     SDL_GetWindowSize(window_, &lw, &lh);
     const float scale = lw > 0 ? std::max(1.f, float(pw) / float(lw)) : 1.f;
+    DrawPresentLayers(e, pw, ph, r);
     DrawAchievementOverlay(e, pw, ph, scale, scene);
     [e endEncoding];
     // When the display really showed it (what Metal's HUD graphs).
@@ -9174,6 +9337,9 @@ void main() {
   SDL_Window* window_;
   SDL_MetalView view_ = nullptr;
   id<MTLTexture> toast_tex_ = nil;
+  // DrawPresentLayers, on the encoding thread.
+  id<MTLTexture> layer_tex_[kPresentLayers] = {};
+  uint64_t layer_serial_[kPresentLayers] = {};
   int toast_w_ = 0, toast_h_ = 0;
   uint64_t toast_serial_ = 0;
   id<MTLDevice> dev_ = nil;
@@ -9775,6 +9941,11 @@ void main() {
   // frame (quad_hdr_fs's r[2].w, the encoding thread's).
   id<MTLTexture> hdr_scene_ = nil;
   bool hdr_snap_ = false;
+  // The frame under a port's layers (Dim), and whether this frame's scene
+  // got it before the HUD.
+  id<MTLRenderPipelineState> dim_small_pipe_ = nil, dim_blur_pipe_ = nil, dim_over_pipe_ = nil, dim_whole_pipe_ = nil;
+  id<MTLTexture> dim_tex_[2] = {};
+  bool dim_failed_ = false, dimmed_ = false;
   int hdr_mode_ = 0;
   // The volumetric fog (RtFog), its look, whether a frame has traced it.
   std::unique_ptr<RtFog> fog_;
