@@ -6631,6 +6631,11 @@ void main() {
   struct Arena {
     std::vector<id<MTLBuffer>> chunks;
     size_t chunk = 0, used = 0;
+    // The chunk in use as Alloc last found it (size 0: none yet), so that
+    // each allocation need not ask the buffer for its address and length.
+    __unsafe_unretained id<MTLBuffer> buf = nil;
+    uint8_t* cpu = nullptr;
+    size_t size = 0;
   };
   struct Read {
     Rect r{};
@@ -6814,7 +6819,11 @@ void main() {
       const bool vertex = r >= 16;
       const Shader& sh = vertex ? vs : ps;
       const uint32_t reg = vertex ? r - 16 : r;
-      if (reg >= sh.samplers) continue;
+      if (reg >= sh.samplers) {
+        if (vertex) break;
+        r = 15;  // on to the vertex shader's
+        continue;
+      }
       if (!vertex && (int(reg) == mask_reg || int(reg) == refl_reg || int(reg) == ao_reg)) {
         // The mask, the reflections: at the pixel drawn (their size the
         // depth's, whose texels the draw's coordinates fall on), nearest;
@@ -6948,8 +6957,17 @@ void main() {
     void (*run)(void*);
     uint32_t at;
   };
+  // Leaves what a vector's resize adds as it is (Rec writes it next), where
+  // std::allocator zeroes it.
+  template <typename T>
+  struct Unfilled : std::allocator<T> {
+    template <typename U>
+    void construct(U* p) {
+      ::new (static_cast<void*>(p)) U;
+    }
+  };
   struct Batch {
-    std::vector<uint8_t> bytes;
+    std::vector<uint8_t, Unfilled<uint8_t>> bytes;
     std::vector<Op> ops;
     std::vector<id> keep;
   };
@@ -7174,7 +7192,7 @@ void main() {
     Arena& arena = arenas_[slot_];
     std::erase_if(arena.chunks, [](id<MTLBuffer> b) { return b.length > kChunk; });
     if (arena.chunks.size() > kKeptChunks) arena.chunks.resize(kKeptChunks);
-    arena.chunk = arena.used = 0;
+    arena.chunk = arena.used = arena.size = 0;
     serial_++;
     frame_open_ = true;
     draw_serial_.store(serial_, std::memory_order_release);
@@ -7418,13 +7436,22 @@ void main() {
   Slice Alloc(size_t bytes, size_t align, bool fatal = true) {
     EnsureFrame();
     Arena& a = arenas_[slot_];
+    const size_t at = (a.used + align - 1) & ~(align - 1);
+    if (at + bytes <= a.size) {
+      a.used = at + bytes;
+      return {a.buf, at, a.cpu + at};
+    }
+    a.size = 0;
     for (;;) {
       if (a.chunk < a.chunks.size()) {
         id<MTLBuffer> b = a.chunks[a.chunk];
         size_t off = (a.used + align - 1) & ~(align - 1);
         if (off + bytes <= b.length) {
           a.used = off + bytes;
-          return {b, off, static_cast<uint8_t*>(b.contents) + off};
+          a.buf = b;
+          a.cpu = static_cast<uint8_t*>(b.contents);
+          a.size = b.length;
+          return {b, off, a.cpu + off};
         }
         if (a.used == 0 && bytes > b.length) {  // too small for this one: replace it
           if (perf_) {
