@@ -154,6 +154,16 @@ target_compile_features(gl_draw_test PRIVATE cxx_std_20)
 target_compile_options(gl_draw_test PRIVATE -O2)
 add_test(NAME gl_draw COMMAND gl_draw_test)
 
+# d3d9_instancing_test: the instanced draws of the Direct3D 9 front end
+# (SetStreamSourceFreq) as they reach gfx::Device: at once where it can,
+# else a draw per instance, reading the same data; against a reference and
+# through recording devices; portable. Its data goes to the build tree.
+add_executable(d3d9_instancing_test d3d9_instancing_test.cpp)
+target_link_libraries(d3d9_instancing_test PRIVATE recomp_d3d9)
+add_test(NAME d3d9_instancing COMMAND d3d9_instancing_test)
+set_tests_properties(d3d9_instancing PROPERTIES
+                     ENVIRONMENT XDG_DATA_HOME=${CMAKE_CURRENT_BINARY_DIR}/d3d9_instancing_data)
+
 # pacing_test: FramePacer's rate and that it waits without spinning;
 # portable. Timing-sensitive, so it runs alone.
 add_executable(pacing_test pacing_test.cpp
@@ -638,6 +648,9 @@ if(APPLE AND NOT RECOMP_IOS)
   set_tests_properties(metal_target_device PROPERTIES SKIP_RETURN_CODE 77
     ENVIRONMENT "CFFIXED_USER_HOME=${CMAKE_CURRENT_BINARY_DIR}/metal_target_device_home")
 
+  # metal_instancing_test: instances drawn at once (ShaderDraw::
+  # instance_count) against the same ones drawn one at a time, pixel by
+  # pixel (skipped as above).
   add_executable(metal_instancing_test metal_instancing_test.cpp)
   target_compile_features(metal_instancing_test PRIVATE cxx_std_20)
   target_include_directories(metal_instancing_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
