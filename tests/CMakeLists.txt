@@ -639,6 +639,21 @@ if(APPLE AND NOT RECOMP_IOS)
     ENVIRONMENT "CFFIXED_USER_HOME=${CMAKE_CURRENT_BINARY_DIR}/metal_target_device_home")
 endif()
 
+# metal_depth_proxy_test: the full-size copy of the scene's depth buffer,
+# for draws to the back buffer when the scene is drawn smaller, through the
+# Metal device itself: it holds what the scene drew, also where a pass
+# wanted it before the scene, and what was drawn into it since (skipped
+# without a Metal device or a window); macOS.
+if(APPLE AND NOT RECOMP_IOS)
+  add_executable(metal_depth_proxy_test metal_depth_proxy_test.cpp)
+  target_compile_features(metal_depth_proxy_test PRIVATE cxx_std_20)
+  target_include_directories(metal_depth_proxy_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+  target_link_libraries(metal_depth_proxy_test PRIVATE recomp_gfx recomp_hlsl SDL3::SDL3)
+  add_test(NAME metal_depth_proxy COMMAND metal_depth_proxy_test)
+  set_tests_properties(metal_depth_proxy PROPERTIES SKIP_RETURN_CODE 77
+    ENVIRONMENT "CFFIXED_USER_HOME=${CMAKE_CURRENT_BINARY_DIR}/metal_depth_proxy_home")
+endif()
+
 # metal_prewarm_test: PrewarmCaches (gfx/prewarm.h) on a cache folder of
 # its own: everything a game's recipes list built into the pipeline
 # archive, and stopped soon when cancelled (skipped without a Metal

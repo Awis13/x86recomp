@@ -1360,6 +1360,7 @@ class MetalDevice final : public Device {
       current_depth_ = 0;
       BindTarget();
     }
+    DropDepthProxies(it->second.tex);
     Keep(it->second.tex);
     depths_.erase(it);
   }
@@ -1613,6 +1614,7 @@ class MetalDevice final : public Device {
       dk.read = dk.wmask = 0xFF;
     }
     BindDepth(dk);
+    if (dk.write) pass_depth_written_ = true;
     Raster(MTLCullModeNone, MTLTriangleFillModeFill, 0, 0);
     ViewportOf({0, 0, double(pass_.w), double(pass_.h), 0, 1});
     StencilRef(uint8_t(stencil));
@@ -3067,6 +3069,7 @@ class MetalDevice final : public Device {
     }
     depth_used_ = dk.test || dk.write;
     BindDepth(dk);
+    if (dk.write) pass_depth_written_ = true;
     if (dk.write && tri && pass_.w == bb_w_ && pass_.h == bb_h_) frame_depth_draws_++;
 
     // Rasterizer: D3D culls by screen winding, CW (2) or CCW (3); front
@@ -5431,10 +5434,22 @@ class MetalDevice final : public Device {
     });
   }
 
+  // Lets go of the full-size copies of a depth buffer about to be destroyed
+  // (they are found by its address, which the next one may get).
+  void DropDepthProxies(id<MTLTexture> src) {
+    auto it = depth_proxies_.find((__bridge void*)src);
+    if (it == depth_proxies_.end()) return;
+    for (DepthCopy& c : it->second) Keep(c.tex);
+    depth_proxies_.erase(it);
+  }
+
   // A full-size copy (w x h) of depth buffer `src` at the internal
-  // resolution, kept per size, copied once a frame (when first wanted:
-  // after the scene). From BeginPassEncoder: no encoder is open.
-  id<MTLTexture> DepthProxy(id<MTLTexture> src, NSUInteger w, NSUInteger h, bool skip_copy = false,
+  // resolution, kept per size, copied when first wanted in a frame and
+  // again once `src` was written (`writes`, Depth's, has moved on): a frame
+  // that starts by clearing the back buffer with the scene's depth buffer
+  // bound wants it before the scene is drawn. From BeginPassEncoder: no
+  // encoder is open.
+  id<MTLTexture> DepthProxy(id<MTLTexture> src, uint64_t writes, NSUInteger w, NSUInteger h, bool skip_copy = false,
                             bool* skipped_copy = nullptr) {
     std::vector<DepthCopy>& sizes = depth_proxies_[(__bridge void*)src];
     auto px = std::find_if(sizes.begin(), sizes.end(),
@@ -5446,10 +5461,11 @@ class MetalDevice final : public Device {
                                                                                 mipmapped:NO];
       td.storageMode = MTLStorageModePrivate;
       td.usage = MTLTextureUsageRenderTarget;
-      px = sizes.insert(sizes.end(), DepthCopy{[dev_ newTextureWithDescriptor:td], 0});
+      px = sizes.insert(sizes.end(), DepthCopy{[dev_ newTextureWithDescriptor:td], 0, 0});
     }
-    if (px->frame != serial_) {
+    if (px->frame != serial_ || px->writes != writes) {
       px->frame = serial_;
+      px->writes = writes;
       if (skip_copy) {
         if (skipped_copy) *skipped_copy = true;
       } else {
@@ -6407,6 +6423,7 @@ void main() {
     bool scaled = false;  // at the internal resolution (ScaledSize)
     WDepth wd;            // the projection draws from w use (reversed_z.h)
     uint64_t rt_epoch = 0, rt_camera = 0;  // as Tex's (RtNoteWrites)
+    uint64_t writes = 0;  // the passes that wrote it, not its full-size copy (DepthProxy)
   };
   // A texture by id (null if none): through tex_at_, not the map.
   Tex* FindTex(TextureId tid) const { return tid < tex_at_.size() ? tex_at_[tid] : nullptr; }
@@ -7554,7 +7571,7 @@ void main() {
 
   // Before a draw or a clear: BindTarget again if what it chose by,
   // besides the bound targets, has moved since (front ends bind only when
-  // their bindings change): the frame (DepthProxy copies once a frame;
+  // their bindings change): the frame (DepthProxy copies anew in each;
   // none open yet means the draw opens the next one) and the upscaler's
   // stage (the back buffer stands for low_color_ until the composite).
   void EnsureTarget() {
@@ -7705,6 +7722,8 @@ void main() {
       else if (seen < kBareAfter) seen++;  // (kPassNeedsDepth stays)
     }
     if (perf_ && pass_has_depth_ && !pass_bare_ && !pass_depth_used_) pc_.idle_passes++;
+    if (pass_depth_written_ && !pass_.proxy)
+      if (auto it = depths_.find(pass_.depth_id); it != depths_.end()) it->second.writes++;
     pass_bare_ = false;
     pass_sig_ = 0;
   }
@@ -7811,6 +7830,7 @@ void main() {
     pass_has_depth_ = pass_.depth != nil;
     pass_sig_ = open_ps_ && bare_targets ? PassSig(open_ps_) : 0;
     pass_depth_used_ = pass_.proxy || (clear_flags_ & 6) || ml_into;
+    pass_depth_written_ = (clear_flags_ & 2) != 0;
     if (perf_ && pass_.depth) {
       pc_.depth_passes++;
       if (bare) pc_.bare_passes++;
@@ -7850,7 +7870,9 @@ void main() {
       id<MTLTexture> c0 = pass_.color[0];
       const bool clearing_depth = SkipProxyCopy(depth_clear_, clear_flags_);
       bool skipped_copy = false;
-      pd.depth = DepthProxy(pass_.depth, std::max<NSUInteger>(1, c0.width >> pass_.level[0]),
+      const auto dit = depths_.find(pass_.depth_id);
+      pd.depth = DepthProxy(pass_.depth, dit != depths_.end() ? dit->second.writes : 0,
+                            std::max<NSUInteger>(1, c0.width >> pass_.level[0]),
                             std::max<NSUInteger>(1, c0.height >> pass_.level[0]), clearing_depth, &skipped_copy);
       // CopyDepth also cleared stencil to 0; preserve that when skipping the first-of-frame copy.
       if (skipped_copy && pass_.stencil && !(clear_flags_ & 4)) {
@@ -9732,7 +9754,8 @@ void main() {
   std::unordered_map<NSUInteger, id<MTLRenderPipelineState>> depth_copy_pipes_;
   struct DepthCopy {
     id<MTLTexture> tex = nil;
-    uint64_t frame = 0;  // serial_ of the last copy
+    uint64_t frame = 0;   // serial_ of the last copy
+    uint64_t writes = 0;  // and Depth::writes then
   };
   std::unordered_map<void*, std::vector<DepthCopy>> depth_proxies_;  // by the scaled depth buffer
   id<MTLTexture> low_color_ = nil;  // the composite at the internal resolution
@@ -9806,13 +9829,13 @@ void main() {
   // bare; the pixel shader of the draw opening it, 0 otherwise); the open
   // pass's signature (0: not opened by a draw, or on targets never opened
   // bare: BareTargets), whether a depth buffer is bound, whether anything
-  // in the pass needed it; and what each signature has shown (a count up
-  // to kBareAfter, or kPassNeedsDepth).
+  // in the pass needed it, and wrote it (DepthProxy); and what each
+  // signature has shown (a count up to kBareAfter, or kPassNeedsDepth).
   int pass_loads_ = 1;
   bool pass_bare_ = false, bare_next_ = false;
   ShaderId open_ps_ = 0;
   uint64_t pass_sig_ = 0;
-  bool pass_has_depth_ = false, pass_depth_used_ = false;
+  bool pass_has_depth_ = false, pass_depth_used_ = false, pass_depth_written_ = false;
   std::unordered_map<uint64_t, uint8_t> pass_idle_;
   // The pass report's PassWhy, recording side: a caller's reason for the
   // EndEncoders it is about to call, why the last render pass ended, that
