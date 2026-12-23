@@ -575,6 +575,20 @@ if(APPLE AND NOT RECOMP_IOS)
     ENVIRONMENT "CFFIXED_USER_HOME=${CMAKE_CURRENT_BINARY_DIR}/metal_target_device_home")
 endif()
 
+# frame_pace_device_test: the Metal device's frames in flight, by what its
+# Present() does (with a hidden window): as many as there are slots with
+# nothing set, 2 with RECOMP_LOW_LATENCY=1 (skipped without a Metal device
+# or a window); macOS.
+if(APPLE AND NOT RECOMP_IOS)
+  add_executable(frame_pace_device_test frame_pace_device_test.cpp)
+  target_compile_features(frame_pace_device_test PRIVATE cxx_std_20)
+  target_include_directories(frame_pace_device_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+  target_link_libraries(frame_pace_device_test PRIVATE recomp_gfx SDL3::SDL3)
+  add_test(NAME frame_pace_device COMMAND frame_pace_device_test)
+  set_tests_properties(frame_pace_device PROPERTIES SKIP_RETURN_CODE 77
+    ENVIRONMENT "CFFIXED_USER_HOME=${CMAKE_CURRENT_BINARY_DIR}/frame_pace_device_home")
+endif()
+
 # metal_prewarm_test: PrewarmCaches (gfx/prewarm.h) on a cache folder of
 # its own: everything a game's recipes list built into the pipeline
 # archive, and stopped soon when cancelled (skipped without a Metal

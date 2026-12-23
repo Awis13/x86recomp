@@ -33,6 +33,7 @@
 
 #include "runtime/gfx/flight_recorder.h"
 #include "runtime/gfx/frame_log.h"
+#include "runtime/gfx/frame_pace_options.h"
 #include "runtime/display.h"
 #include "runtime/hle/display_modes.h"
 #include "runtime/hle/hle.h"
@@ -1331,10 +1332,7 @@ void PumpHostEvents() {
 }
 
 void PumpHostEventsIfStale() {
-  static const bool on = [] {
-    const char* e = std::getenv("RECOMP_LOW_LATENCY");
-    return e && *e == '1';
-  }();
+  static const bool on = gfx::LowLatencyOn();
   if (!on || !g_sdl_up || !OnMainThread()) return;
   const Uint64 now = SDL_GetTicksNS();
   if (now - g_last_pump_ns < 250000ull) return;

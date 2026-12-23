@@ -1169,7 +1169,7 @@ class MetalDevice final : public Device {
 #if TARGET_OS_OSX
       Rec([this, vsync] {
         layer_.displaySyncEnabled = vsync;
-        layer_.maximumDrawableCount = NSUInteger(pace_opts_.DrawablesFor(vsync));
+        if (pace_opts_.low_latency) layer_.maximumDrawableCount = NSUInteger(pace_opts_.DrawablesFor(vsync));
       });
 #endif
       vsync_ = vsync;
@@ -7171,8 +7171,10 @@ void main() {
           c.begun_ns = got;
       }
     }
-    const double wake_t = last_pace_return_t_.exchange(0.0, std::memory_order_relaxed);
-    frame_start_t_ = wake_t > 0.0 ? wake_t : CACurrentMediaTime();
+    if (pace_opts_.low_latency) {  // (only its start delay asks how long frames take)
+      const double wake_t = last_pace_return_t_.exchange(0.0, std::memory_order_relaxed);
+      frame_start_t_ = wake_t > 0.0 ? wake_t : CACurrentMediaTime();
+    }
     frame_first_pass_ = true;
     slot_ = (slot_ + 1) % kSlots;
     // The slot's last frame is done: a frame that took more (a level's
@@ -9094,13 +9096,13 @@ void main() {
     DrawAchievementOverlay(e, pw, ph, scale, scene);
     [e endEncoding];
     // When the display really showed it (what Metal's HUD graphs).
-    std::shared_ptr<PaceState> pace = pace_;
+    std::shared_ptr<PaceState> pace = pace_opts_.display != FramePaceOptions::Display::Off ? pace_ : nullptr;
     std::shared_ptr<ShownStats> st = shown_;
     frame_drawable_ = true;
     [drawable addPresentedHandler:^(id<MTLDrawable> shown_drawable) {
       const double t = shown_drawable.presentedTime;
       FrameLogLine("s %.4f", t);  // (the frame log's; 0: dropped)
-      {
+      if (pace) {
         std::lock_guard<std::mutex> l(pace->mu);
         if (enc_serial > pace->disp_done) pace->disp_done = enc_serial;
         if (t > 0) {
@@ -9121,7 +9123,7 @@ void main() {
           pace->last_present_t = t;
         }
       }
-      pace->cv.notify_all();
+      if (pace) pace->cv.notify_all();
       if (t <= 0) return;  // dropped
       std::lock_guard<std::mutex> l(st->mu);
       st->shown.push_back(t);
@@ -9134,8 +9136,8 @@ void main() {
     // RECOMP_LOW_LATENCY: a tenth sooner there, so that a frame ready in
     // time does not miss a refresh by the clocks' drift, and not at all on a
     // fixed 60 Hz display, which vsync alone paces.
-    const double min_dur = MinFrameDuration();
-    const bool after_min = vsync_ && !link_on_ && (!pace_opts_.low_latency || min_dur < 0.012);
+    const double min_dur = vsync_ && !link_on_ ? MinFrameDuration() : 0.0;
+    const bool after_min = min_dur > 0.0 && (!pace_opts_.low_latency || min_dur < 0.012);
     if (after_min)
       [cmd_ presentDrawable:drawable afterMinimumDuration:pace_opts_.low_latency ? min_dur * 0.9 : min_dur];
     else
@@ -10174,7 +10176,8 @@ void main() {
     std::vector<double> latency;  // ms from the game's Present to the display
   };
 
-  bool UseDisplayPace(bool vsync_now) const { return !link_on_ && pace_opts_.PacesOnDisplay(vsync_now); }
+  // (With RECOMP_DISPLAY_LINK only where RECOMP_PACE_PRESENT=1 asks for it.)
+  bool UseDisplayPace(bool vsync_now) const { return pace_opts_.PacesOnDisplay(vsync_now && !link_on_); }
 
   // Until frame `next_serial` has a slot: the frame in_flight before it is
   // done on the GPU (never more than kSlots back, whose arena it takes) and,

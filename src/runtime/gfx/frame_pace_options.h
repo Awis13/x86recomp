@@ -8,6 +8,12 @@
 
 namespace recomp::gfx {
 
+// RECOMP_LOW_LATENCY=1; off by default. Asked here only.
+inline bool LowLatencyOn() {
+  const char* e = std::getenv("RECOMP_LOW_LATENCY");
+  return e && *e == '1';
+}
+
 struct FramePaceOptions {
   // RECOMP_LOW_LATENCY=1 (off by default): less time between the game
   // reading its input and the picture made from it. Present() returns once
@@ -33,8 +39,7 @@ struct FramePaceOptions {
 
   static FramePaceOptions FromEnv(int slots) {
     FramePaceOptions o;
-    const char* ll = std::getenv("RECOMP_LOW_LATENCY");
-    o.low_latency = ll && *ll == '1';
+    o.low_latency = LowLatencyOn();
     o.in_flight = o.low_latency ? std::min(2, slots) : slots;
     if (const char* e = std::getenv("RECOMP_FRAMES_IN_FLIGHT")) {
       o.in_flight = std::clamp(std::atoi(e), 1, slots);
