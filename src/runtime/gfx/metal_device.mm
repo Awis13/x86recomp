@@ -8286,6 +8286,10 @@ void main() {
     PipelineArchive::Options o;
     o.dir = ArchiveFolder(MetalCacheDir());
     o.scope = ArchiveScope(dev_);  // with the translation's version (metal_cache.h)
+    // RECOMP_ARCHIVE_LAZY=1: earlier runs' archives opened only once Metal's own cache proves empty.
+    const char* lazy = std::getenv("RECOMP_ARCHIVE_LAZY");
+    o.lazy = lazy && *lazy == '1';
+    if (o.lazy) std::fprintf(stderr, "gfx: pipeline archives opened only when needed (RECOMP_ARCHIVE_LAZY)\n");
 #if TARGET_OS_IOS || TARGET_OS_TV
     o.target = AheadQueue();
     // The platform budget is shared with prewarm in Options' defaults.
