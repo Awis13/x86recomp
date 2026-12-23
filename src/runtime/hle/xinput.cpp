@@ -179,6 +179,7 @@ void ReadGamepad(SDL_Gamepad* gp, uint8_t out[12]) {
 // XInputGetState(dwUserIndex, pState): XINPUT_STATE {dwPacketNumber,
 // XINPUT_GAMEPAD}; the packet number changes when the state does.
 HLE_NAMED("xinput1_3.dll", "#2", XInputGetState, 2) {
+  PumpHostEventsIfStale();
   std::lock_guard<std::mutex> l(g_mu);
   Pad* p = PadAt(Arg(c, 0));
   if (!p) return ERROR_DEVICE_NOT_CONNECTED;
