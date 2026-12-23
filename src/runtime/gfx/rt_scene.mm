@@ -2437,9 +2437,11 @@ class MetalRtScene final : public RtScene {
     return best;
   }
 
-  // Instance `p`'s summary (RtInstanceSummary) onto describe_.
-  void Describe(const Pending& p, bool carried, bool retained) {
+  // Instance `p`'s summary (RtInstanceSummary) onto describe_; `id` the
+  // acceleration structure it names.
+  void Describe(const Pending& p, MTLResourceID id, bool carried, bool retained) {
     RtInstanceSummary s;
+    s.structure = id._impl;
     s.view = p.camera == kCapturedCamera ? 2 : p.camera == kAnyCamera ? 1 : 0;
     s.carried = carried;
     s.retained = retained;
@@ -2512,20 +2514,22 @@ class MetalRtScene final : public RtScene {
     };
     // (kind: 0 this frame's, 1 carried, 2 retained.)
     auto put = [&](const Pending& p, const PendingMat* pm, int kind) {
-      if (describe_) Describe(p, kind == 1, kind == 2);
+      RtBlas* b = p.blas;
       Desc d = p.desc;
       d.userID = slot;
+      // (The BLAS's structure now: a compacted one may have taken the place
+      // of the one a carried or retained instance was drawn with.)
+      d.accelerationStructureID = b->id;
+      if (describe_) Describe(p, b->id, kind == 1, kind == 2);
       RtInstanceInfo info = p.info;
-      RtBlas* b = p.blas;
       if (b->captured) {
         d.options = MTLAccelerationStructureInstanceOptions(b->opts);
         info.flags = b->opts | kRtInfoCaptured;
         tlas_captured_++;
       }
       if (b->parts) {
-        // An actor: its BLAS, mask and triangles known once it was made;
-        // a slot a part.
-        d.accelerationStructureID = b->id;
+        // An actor: its mask and triangles known once it was made; a slot
+        // a part.
         d.mask = b->mask;
         info.triangles = b->triangles;
         for (uint32_t k = 0; k < b->parts; k++) {
@@ -2580,7 +2584,7 @@ class MetalRtScene final : public RtScene {
       slot++;
       // (Its other pieces: the same instance but for the BLAS, a slot each.)
       for (const RtBlas::Piece& c : b->pieces) {
-        if (describe_) Describe(p, kind == 1, kind == 2);
+        if (describe_) Describe(p, c.id, kind == 1, kind == 2);
         Desc dc = d;
         dc.userID = slot;
         dc.accelerationStructureID = c.id;
@@ -3592,6 +3596,8 @@ class MetalRtScene final : public RtScene {
       RtBlas* b = it->second.get();
       if (b->mesh != c.mesh || b->retired) continue;
       const uint64_t dst_bytes = c.dst.allocatedSize, src_bytes = c.src.allocatedSize;
+      // (In use again: not let go with its frame slot.)
+      for (FrameSlot& s : slots_) std::erase(s.compact_retire, c.src);
       if (c.piece == 0 && b->as == c.dst) {
         b->as = c.src;
         b->id = c.src.gpuResourceID;

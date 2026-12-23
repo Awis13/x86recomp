@@ -632,6 +632,7 @@ struct RtInstanceSummary {
   uint8_t view = 0;
   bool carried = false, retained = false, box = false;
   uint32_t draw = 0, mesh = 0, triangles = 0;
+  uint64_t structure = 0;  // the resource ID of the acceleration structure it names
   float lo[3] = {}, hi[3] = {};
 };
 

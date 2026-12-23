@@ -21,7 +21,9 @@
 // detail), with their BLAS, when idle and past the cap; in snapshots; what
 // moves and captured draws not retained; another view's listed on two
 // frames of 16 kept in every TLAS; their BLASes the last to go at the BLAS
-// memory cap. The main view's size at a render scale. The bookkeeping of
+// memory cap. A static mesh's BLAS replaced by a compacted one: the instances
+// kept from earlier frames name the new one, and the old one is used on when
+// the copy was never encoded. The main view's size at a render scale. The bookkeeping of
 // static draws frame after frame: mesh keys hashed once a draw, one
 // geometry at one place from two views (either first), other views' BLAS
 // of a geometry with two alpha-cut variants, the instances' order, places
@@ -2729,6 +2731,79 @@ int BenchChecks(Gpu& g) {
 }
 }  // namespace
 
+// Static BLASes compacted kSlots frames after their build: an instance
+// retained from before names the compacted one, as the one it was drawn with
+// is let go kSlots frames later; where the copy was never encoded (no
+// EndFrame before the next BeginFrame) the first one stays in use.
+int CompactChecks(Gpu& g) {
+  int failures = 0;
+  Mat vp, wf, wb, a, b;
+  Perspective(vp, 1.0f, 1.0f, 0.5f, 1000.0f);  // looking down +z from the origin
+  Translate(wf, 0, 0, 5);                      // in front
+  Translate(wb, 0, 0, -5);                     // behind the camera
+  MulRows(wf, vp, a);
+  MulRows(wb, vp, b);
+  constexpr int kSide = 40;  // (3200 triangles: large enough to be compacted)
+  Pos pos;
+  std::vector<uint16_t> ib;
+  for (int y = 0; y <= kSide; y++)
+    for (int x = 0; x <= kSide; x++) pos.push_back({x * 0.2f, y * 0.2f, 0});
+  for (int y = 0; y < kSide; y++)
+    for (int x = 0; x < kSide; x++) {
+      const uint16_t p = uint16_t(y * (kSide + 1) + x), r = uint16_t(p + kSide + 1);
+      for (uint16_t c : {p, uint16_t(p + 1), r, uint16_t(p + 1), uint16_t(r + 1), r}) ib.push_back(c);
+    }
+  const uint32_t triangles = uint32_t(ib.size() / 3);
+  Mesh large = MakeMesh(pos, ib, 16, 0, 2, 4, triangles, 0, 1), small = Square(2);
+  const Query aft = Ray(0.51f, 0.53f, 0, 0, 0, -1);
+  {
+    auto s = g.Scene({}, true);
+    if (!s) return Check(false, "scene made");
+    uint64_t serial = 1, first = 0, last = 0, built = 0;
+    const RtFrame* f = nullptr;
+    bool listed = true;
+    for (int k = 0; k < 3 * RtScene::kSlots + 2; k++) {
+      std::vector<RtInstanceSummary> sum;
+      s->DescribeNextTlas(&sum);
+      f = g.Frame(*s, serial++, [&] {
+        if (k < 2) s->Add(large.key, large.g, wb, b, 3, 4);  // (then retained)
+        s->Add(small.key, small.g, wf, a, 3, 4);
+      });
+      last = 0;
+      for (const RtInstanceSummary& x : sum)
+        if (x.triangles == triangles) last = x.structure;
+      listed = listed && f && f->instances == 2 && last != 0;
+      if (k == 0) first = last, built = s->Stats().blas_bytes;
+    }
+    if (listed && s->Stats().blas_bytes == built) {
+      std::printf("     (no BLAS compacted on this GPU: not checked)\n");
+      return failures;
+    }
+    // (Traced only where it names the new one: the first is gone.)
+    const bool renamed = listed && last != first;
+    failures += Check(renamed && Near(g.Trace(f, {aft})[0].t, 5),
+                      "a retained instance whose BLAS was compacted: names the compacted one (a ray hits it)");
+  }
+  {
+    auto s = g.Scene({}, true);
+    if (!s) return failures + Check(false, "scene made");
+    uint64_t serial = 1;
+    auto draw = [&] { s->Add(large.key, large.g, wb, b, 3, 4); };
+    const RtFrame* f = nullptr;
+    for (int k = 0; k < RtScene::kSlots; k++) f = g.Frame(*s, serial++, draw);
+    const uint64_t built = s->Stats().blas_bytes;
+    s->BeginFrame(serial, serial - 1);  // (compacted, the copy never encoded)
+    serial++;
+    bool ok = f && s->Stats().blas_bytes < built;
+    for (int k = 0; k < 2 * RtScene::kSlots; k++) {
+      f = g.Frame(*s, serial++, draw);
+      ok = ok && f && f->instances == 1 && s->Stats().blas_bytes == built && Near(g.Trace(f, {aft})[0].t, 5);
+    }
+    failures += Check(ok, "a compacted copy never encoded: the first BLAS stays in use");
+  }
+  return failures;
+}
+
 int main() {
   @autoreleasepool {
     int failures = CpuChecks() + AlphaCpuChecks() + ResolveChecks();
@@ -2749,6 +2824,7 @@ int main() {
     failures += AlphaChecks(g);
     failures += AlphaMoreChecks(g);
     failures += RetainChecks(g);
+    failures += CompactChecks(g);
     failures += BookkeepingChecks(g);
     failures += BenchChecks(g);
     if (g.arena.full) failures += Check(false, "test arena large enough");
