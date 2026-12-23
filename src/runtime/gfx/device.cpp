@@ -14,6 +14,7 @@ std::mutex g_present_mu;
 Presentation g_present{};
 std::atomic<bool> g_ray_shadows{false}, g_ray_reflections{false}, g_ray_forward{false}, g_ray_forward_shadows{false};
 RtLightTaker<Device> g_light_device;  // NoteRtLightDevice's
+RtLightTaker<Device> g_mover_device;  // NoteSceneMoverDevice's
 }  // namespace
 
 // The device is destroyed on the thread that makes its calls, the one
@@ -29,6 +30,12 @@ void NoteRtLightDevice(Device* d, bool on) { g_light_device.Note(d, on); }
 void SetRtPlainPlaces(const float* places, size_t count) {
   if (Device* d = g_light_device.Get()) d->SetRtPlainPlaces(places, count);
 }
+
+void SetSceneMovers(const SceneMover* movers, size_t count) {
+  if (Device* d = g_mover_device.Get()) d->SetSceneMovers(movers, count);
+}
+bool WantsSceneMovers() { return g_mover_device.Get() != nullptr; }
+void NoteSceneMoverDevice(Device* d, bool on) { g_mover_device.Note(d, on); }
 
 bool RayTracedShadows() { return g_ray_shadows.load(std::memory_order_acquire); }
 

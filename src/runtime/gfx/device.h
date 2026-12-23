@@ -475,6 +475,15 @@ struct ShaderDraw {
   const Rect* scissor = nullptr;
 };
 
+// A rigid thing that moves on its own (a vehicle), as a box around it.
+struct SceneMover {
+  float axis[3][3];  // the box's directions in the world, of length 1
+  float at[3];       // its origin
+  float lo[3], hi[3];  // its extent from there along each of them, metres
+  float velocity[3];   // metres a second
+  bool still;          // stands still on the screen as the camera follows it: never blurred
+};
+
 class Device {
  public:
   virtual ~Device() = default;
@@ -860,6 +869,8 @@ class Device {
   // Places whose forward draws trace no lamp ray
   // (gfx::SetRtPlainPlaces).
   virtual void SetRtPlainPlaces(const float* places, size_t count) { (void)places, (void)count; }
+  // What moves on its own in the frame being drawn (gfx::SetSceneMovers).
+  virtual void SetSceneMovers(const SceneMover* movers, size_t count) { (void)movers, (void)count; }
 };
 
 // Whether the device made last traces shadows (RayShadow): ray tracing on,
@@ -913,6 +924,15 @@ void SetRtPlainPlaces(const float* places, size_t count);
 // is the registered one (another device that took over stays). Devices are
 // made and destroyed on the thread that makes their calls, SetRtLights's.
 void NoteRtLightDevice(Device* d, bool on);
+
+// What moves on its own in the frame being drawn, for its motion blur
+// (gfx/motion_blur.h): copied, kept until the next call, from the thread that
+// makes the device's calls. Ignored by a device without motion blur; a game
+// asks WantsSceneMovers before it looks for any.
+void SetSceneMovers(const SceneMover* movers, size_t count);
+bool WantsSceneMovers();
+// Backends that take them say so, like NoteRtLightDevice.
+void NoteSceneMoverDevice(Device* d, bool on);
 
 // A ShaderDraw's state changes through the setters, for backends that
 // take them no faster way.

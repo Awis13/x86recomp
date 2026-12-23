@@ -585,7 +585,7 @@ if(APPLE)
   set_tests_properties(metal_output_curve PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
-# metal_motion_blur_test: the camera's motion blur (gfx/motion_blur.h) on the
+# metal_motion_blur_test: the motion blur (gfx/motion_blur.h) on the
 # GPU (skipped without a Metal device); macOS.
 if(APPLE)
   add_executable(metal_motion_blur_test metal_motion_blur_test.mm)
