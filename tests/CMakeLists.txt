@@ -639,6 +639,20 @@ if(APPLE AND NOT RECOMP_IOS)
     ENVIRONMENT "CFFIXED_USER_HOME=${CMAKE_CURRENT_BINARY_DIR}/metal_target_device_home")
 endif()
 
+# metal_draw_state_test: random draws through the Metal device, one after
+# another and each in a render pass of its own with every state given
+# again: the same pixels (skipped without a Metal device or a window);
+# macOS.
+if(APPLE AND NOT RECOMP_IOS)
+  add_executable(metal_draw_state_test metal_draw_state_test.cpp)
+  target_compile_features(metal_draw_state_test PRIVATE cxx_std_20)
+  target_include_directories(metal_draw_state_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+  target_link_libraries(metal_draw_state_test PRIVATE recomp_gfx recomp_hlsl SDL3::SDL3)
+  add_test(NAME metal_draw_state COMMAND metal_draw_state_test)
+  set_tests_properties(metal_draw_state PROPERTIES SKIP_RETURN_CODE 77
+    ENVIRONMENT "CFFIXED_USER_HOME=${CMAKE_CURRENT_BINARY_DIR}/metal_draw_state_home")
+endif()
+
 # metal_prewarm_test: PrewarmCaches (gfx/prewarm.h) on a cache folder of
 # its own: everything a game's recipes list built into the pipeline
 # archive, and stopped soon when cancelled (skipped without a Metal
