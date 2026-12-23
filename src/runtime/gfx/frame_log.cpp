@@ -97,6 +97,7 @@ Log* Open() {
       "# q serial pass_id:ms ... (the frame's GPU time, every pass in the order it ran)\n"
       "# c serial slot_wait_ms record_ms rt_note_ms snapshot_ms end_ms (the render thread's CPU of the frame)\n"
       "# r serial tlas_instances blas_builds captured_instances lights_on_screen forward_ray_draws\n"
+      "# d serial present_s display_s result (host clock, zero display time if not shown)\n"
       "# s display_s | sg display_s (a rendered | generated frame shown; the host's clock, 0: not shown, dropped "
       "or the window hidden)\n"
       "# w t_s x y z heading in_car speed_mps cam_x cam_y cam_z cam_heading cam_pitch fov hour minute weather "

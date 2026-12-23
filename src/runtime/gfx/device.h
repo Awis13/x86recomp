@@ -868,7 +868,8 @@ class Device {
   // (gfx::SetRtPlainPlaces).
   virtual void SetRtPlainPlaces(const float* places, size_t count) { (void)places, (void)count; }
   // Optional temporal inputs. The lighting boundary is also useful without rays.
-  virtual void SetTemporalInputs(bool /*reactive*/, bool /*motion*/, bool /*sampling*/, int /*world_register*/) {}
+  virtual void SetTemporalInputs(bool /*reactive*/, bool /*motion*/, bool /*sampling*/, int /*world_register*/,
+                                 bool /*scene_shots*/ = false) {}
   virtual bool WantsLightingBoundary() const { return false; }
 };
 
