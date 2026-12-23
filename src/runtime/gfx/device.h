@@ -420,6 +420,8 @@ struct VertexStream {
   uint64_t buffer = 0;
   uint32_t buffer_offset = 0;
   bool dynamic = false;
+  // Hardware instancing divisor (0: per-vertex; >0: per-instance every N instances).
+  uint32_t instance_divisor = 0;
 };
 
 // A Direct3D 9 draw with shaders. Vertex v of a stream is at data +
@@ -442,9 +444,11 @@ struct ShaderDraw {
   uint64_t index_version = 0, index_buffer = 0;
   uint32_t index_offset = 0;
   bool index_dynamic = false;
-  // Drawn once per instance (instancing); streams of stride 0 then hold
-  // the instance's data.
+  // Drawn once per instance (instancing); streams of stride 0 hold
+  // per-instance data when drawn via CPU loop, or streams with
+  // instance_divisor > 0 when drawn via hardware instancing (instance_count > 1).
   bool instanced = false;
+  uint32_t instance_count = 1;
   // Constant registers: float c (vs 256, ps 224), int i (16 x 4), bool b
   // (16).
   const float (*vs_float)[4] = nullptr;
@@ -483,6 +487,9 @@ class Device {
   // work. Without them, front ends draw fixed-function state with shaders
   // of their own.
   virtual bool HasFixedFunction() const { return true; }
+  // Whether DrawShader honours ShaderDraw::instance_count > 1 and
+  // VertexStream::instance_divisor > 0 in a single GPU draw call.
+  virtual bool HasHardwareInstancing() const { return false; }
 
   // ---- memory the CPU and the GPU share (Apple's unified memory)
   // Whether the device can read host memory in place (MapSharedMemory).

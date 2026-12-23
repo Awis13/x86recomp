@@ -637,6 +637,14 @@ if(APPLE AND NOT RECOMP_IOS)
   add_test(NAME metal_target_device COMMAND metal_target_device_test)
   set_tests_properties(metal_target_device PROPERTIES SKIP_RETURN_CODE 77
     ENVIRONMENT "CFFIXED_USER_HOME=${CMAKE_CURRENT_BINARY_DIR}/metal_target_device_home")
+
+  add_executable(metal_instancing_test metal_instancing_test.cpp)
+  target_compile_features(metal_instancing_test PRIVATE cxx_std_20)
+  target_include_directories(metal_instancing_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+  target_link_libraries(metal_instancing_test PRIVATE recomp_gfx recomp_hlsl SDL3::SDL3)
+  add_test(NAME metal_instancing COMMAND metal_instancing_test)
+  set_tests_properties(metal_instancing PROPERTIES SKIP_RETURN_CODE 77
+    ENVIRONMENT "CFFIXED_USER_HOME=${CMAKE_CURRENT_BINARY_DIR}/metal_instancing_home")
 endif()
 
 # metal_prewarm_test: PrewarmCaches (gfx/prewarm.h) on a cache folder of
