@@ -626,7 +626,8 @@ class MetalDevice final : public Device {
       // RECOMP_OUTPUT_CURVE=bt709|<power>: the curve the finished frame,
       // the HUD with it, goes through to the window (output_curve.h).
       output_curve_ = ParseOutputCurve(std::getenv("RECOMP_OUTPUT_CURVE"));
-      // RECOMP_SKIP_CLEARED_DEPTH_COPY, RECOMP_DEPTH_ONLY_CLEAR (depth_clear.h).
+      // RECOMP_SKIP_CLEARED_DEPTH_COPY, RECOMP_DEPTH_ONLY_CLEAR,
+      // RECOMP_CLEAR_PASS_DRAW (depth_clear.h).
       depth_clear_ = DepthClearOptionsFromEnv();
       if (output_curve_.kind == OutputCurve::kBt709)
         std::fprintf(stderr, "gfx: output curve: sRGB decoded, BT.709 encoded\n");
@@ -7746,8 +7747,34 @@ void main() {
     if (!enc_open_ && clear_flags_ && pass_.color[0]) {
       const bool depth_only = DepthOnlyClear(depth_clear_, clear_flags_, pass_.depth != nil);
       BeginPassEncoder(depth_only);
+      if (depth_clear_.clear_pass_draw) DrawNothing(!depth_only);
     }
     EndEncoders();
+  }
+
+  // One pixel of a triangle that writes nothing, in the pass just opened
+  // (`color`: its colour targets are attached). RECOMP_CLEAR_PASS_DRAW.
+  void DrawNothing(bool color) {
+    PipeKey pk = PassKey();
+    pk.vs = kClearVs;
+    pk.ps = kClearPs;
+    for (int i = 0; i < 4; i++) {
+      pk.mask[i] = 0;
+      if (!color) pk.color[i] = 0;
+    }
+    BindPipeline(pk);
+    DepthKey dk{};
+    dk.func = dk.sfunc = dk.bfunc = uint8_t(MTLCompareFunctionAlways);
+    BindDepth(dk);
+    Raster(MTLCullModeNone, MTLTriangleFillModeFill, 0, 0);
+    ViewportOf({0, 0, double(pass_.w), double(pass_.h), 0, 1});
+    ScissorOf({0, 0, 1, 1});
+    Rec([this] {
+      const float zero[4] = {};
+      [enc_ setVertexBytes:zero length:sizeof zero atIndex:0];
+      [enc_ setFragmentBytes:zero length:sizeof zero atIndex:0];
+      [enc_ drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    });
   }
 
   // Ends the encoders (a pending clear left pending).
@@ -9762,7 +9789,7 @@ void main() {
   id<MTLComputePipelineState> taa_pipe_ = nil, rcas_pipe_ = nil;  // EnsureTaa; EnsureSharpen
   float sharpness_ = 0.5f;  // RECOMP_SHARPNESS
   OutputCurve output_curve_;  // RECOMP_OUTPUT_CURVE
-  DepthClearOptions depth_clear_;  // RECOMP_SKIP_CLEARED_DEPTH_COPY, RECOMP_DEPTH_ONLY_CLEAR
+  DepthClearOptions depth_clear_;  // RECOMP_SKIP_CLEARED_DEPTH_COPY, RECOMP_DEPTH_ONLY_CLEAR, RECOMP_CLEAR_PASS_DRAW
   AutoHdr hdr_;               // RECOMP_HDR
   // The screen's EDR headroom (1: none), read on the main thread every
   // second or so, and the presents since; the encoding thread's smoothed
