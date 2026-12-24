@@ -1,4 +1,4 @@
-// depth_clear_test: the two depth clear savings of the Metal backend
+// depth_clear_test: the three clear savings of the Metal backend
 // (gfx/depth_clear.h): off unless their switch is exactly 1, and with them
 // off every decision is the one the backend made before them.
 
@@ -23,11 +23,13 @@ void Check(bool ok, const char* what) {
 
 int main() {
   for (const char* off : {(const char*)nullptr, "", "0", "11", "yes", " 1"}) {
-    const DepthClearOptions o = ParseDepthClearOptions(off, off);
-    Check(!o.skip_cleared_copy && !o.depth_only_pass, "off unless the switch is 1");
+    const DepthClearOptions o = ParseDepthClearOptions(off, off, off);
+    Check(!o.skip_cleared_copy && !o.depth_only_pass && !o.clear_pass_draw, "off unless the switch is 1");
   }
-  const DepthClearOptions off{}, copy = ParseDepthClearOptions("1", nullptr), pass = ParseDepthClearOptions(nullptr, "1");
-  Check(copy.skip_cleared_copy && !copy.depth_only_pass && pass.depth_only_pass && !pass.skip_cleared_copy,
+  const DepthClearOptions off{}, copy = ParseDepthClearOptions("1", nullptr, nullptr), pass = ParseDepthClearOptions(nullptr, "1", nullptr),
+                          draw = ParseDepthClearOptions(nullptr, nullptr, "1");
+  Check(copy.skip_cleared_copy && !copy.depth_only_pass && !copy.clear_pass_draw && pass.depth_only_pass && !pass.skip_cleared_copy &&
+            !pass.clear_pass_draw && draw.clear_pass_draw && !draw.skip_cleared_copy && !draw.depth_only_pass,
         "each switch turns on its own saving");
 
   for (unsigned flags = 0; flags < 8; flags++)
