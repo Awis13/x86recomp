@@ -427,16 +427,18 @@ kernel void taa_cs(texture2d<half, access::read> color [[texture(0)]],
   const uint2 size = uint2(color.get_width(), color.get_height());
   if (gid.x >= size.x || gid.y >= size.y) return;
   const int2 last = int2(size) - 1;
-  half3 mean = 0.0h, sq = 0.0h;
+  // (32-bit sums: in 16 bits a plain area gets a deviation of up to 0.03 by
+  // rounding alone, and what passed in front of it shows for 20 frames.)
+  float3 mean = 0.0, sq = 0.0;
   float3 filtered = 0.0;
   float wsum = 0.0;
   for (int y = -1; y <= 1; y++)
     for (int x = -1; x <= 1; x++) {
-      const half3 c = rgb_to_ycocg(color.read(uint2(clamp(int2(gid) + int2(x, y), 0, last))).rgb);
+      const float3 c = float3(rgb_to_ycocg(color.read(uint2(clamp(int2(gid) + int2(x, y), 0, last))).rgb));
       // The neighbour's sample lies at its centre less the jitter.
       const float2 d = float2(x, y) - p.jitter;
       const float w = exp(-2.29 * dot(d, d));
-      filtered += float3(c) * w;
+      filtered += c * w;
       wsum += w;
       mean += c;
       sq += c * c;
@@ -458,11 +460,12 @@ kernel void taa_cs(texture2d<half, access::read> color [[texture(0)]],
     const float2 uv = (float2(gid) + 0.5) * p.inv_size + mv;
     if (prev.w > 0.0 && all(uv >= 0.0) && all(uv <= 1.0)) {
       constexpr sampler s(filter::linear, address::clamp_to_edge);
-      mean /= 9.0h;
-      const half3 sigma = sqrt(max(sq / 9.0h - mean * mean, 0.0h)) * half(p.gamma) + 1.0e-3h;
+      mean /= 9.0;
+      const half3 mid = half3(mean);
+      const half3 sigma = half3(sqrt(max(sq / 9.0 - mean * mean, 0.0)) * p.gamma) + 1.0e-3h;
       half3 h = rgb_to_ycocg(half3(taa_history(history, s, uv, float2(size), p.inv_size)));
-      const half3 off = h - mean, ext = abs(off) / sigma;
-      h = mean + off / max(1.0h, max(ext.x, max(ext.y, ext.z)));
+      const half3 off = h - mid, ext = abs(off) / sigma;
+      h = mid + off / max(1.0h, max(ext.x, max(ext.y, ext.z)));
       const float moved = length(mv * float2(size));
       res = mix(h, cur, half(mix(p.w_min, p.w_max, saturate(moved * p.w_per_px))));
     }
