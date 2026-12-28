@@ -45,7 +45,7 @@ struct PipeKey {
   uint16_t depth, stencil;
   uint8_t blend, src, dst, op, src_a, dst_a, op_a;
   uint8_t mask[4];
-  uint8_t lean;  // kLean*: the shaders' lean variants
+  uint8_t lean;  // kLeanPs, kRtForwardPs, kPreciseVs: how the shaders are made
   bool operator==(const PipeKey& o) const { return std::memcmp(this, &o, sizeof *this) == 0; }
 };
 static_assert(sizeof(PipeKey) == 32, "no padding");
@@ -57,6 +57,10 @@ constexpr uint8_t kLeanPs = 1;  // the pixel shader without the alpha test
 // key has the patch's version (ArchiveKey: a pipeline of an older patch
 // is not taken for one of this).
 constexpr uint8_t kRtForwardPs = 2;
+// Not a variant either: the vertex shader is compiled with precise math
+// (TemporalPositionOptions, for object motion). Its hash differs too, but
+// PrewarmCaches cannot tell from a hash how to compile it.
+constexpr uint8_t kPreciseVs = 4;
 
 // A pipeline compiled in a run, for later runs: its shaders' translations
 // (Shader::hash) and the rest of its key (vs, ps 0). The pipeline

@@ -180,6 +180,7 @@ struct VertexDecl final : com::Tagged<com::TagOf("d3d9.VertexDecl")> {
 struct Shader final : com::Tagged<com::TagOf("d3d9.Shader")> {
   uint32_t device = 0;
   bool pixel = false;
+  uint8_t motion_group = 0;
   std::vector<uint32_t> tokens;  // the function, END token included
   // A function D3DXCompileShader translated (TranslatedFunction), and
   // the gfx shader made from it.

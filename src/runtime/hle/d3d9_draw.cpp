@@ -672,6 +672,10 @@ void DrawCounted(Device& d, gfx::ShaderDraw& sd, const char* what) {
 
   sd.vs = ff ? ff->id : vs->id;
   sd.ps = ffp ? ffp->id : ps->id;
+  sd.motion_group = ps && ps->motion_group ? ps->motion_group : vs ? vs->motion_group : 0;
+  const gfx::DrawOwner owner = gfx::CurrentDrawOwner();
+  sd.motion_owner = owner.id;
+  sd.motion_tracked = owner.id && owner.tracked;
   sd.vs_float = ff ? ff_consts : d.vs_f;
   sd.vs_int = d.vs_i;
   sd.vs_bool = reinterpret_cast<const uint32_t*>(d.vs_b);

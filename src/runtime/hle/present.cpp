@@ -47,9 +47,13 @@ namespace {
 std::mutex g_shot_mu;
 std::string g_shot_path;  // RequestShot's, until the next frame saves it
 
-void SaveFrame(gfx::Device& dev, int w, int h, const std::string& path) {
+// Whether its motion was saved too (<ID>_SHOT_MOTION=1).
+bool SaveFrame(gfx::Device& dev, int w, int h, const std::string& path) {
+  bool motion = false;
   std::vector<uint8_t> px(size_t(w) * h * 4);
   dev.ReadBackFront({0, 0, w, h}, px.data(), uint32_t(w * 4), gfx::Format::X8R8G8B8);
+  if (const char* e = Env("SHOT_MOTION"); e && *e == '1')
+    motion = dev.SaveMotion((path + ".motion").c_str());
   // Relative to the working directory (SDL would take a relative path from
   // the app bundle on iOS).
   std::string file = path;
@@ -61,6 +65,7 @@ void SaveFrame(gfx::Device& dev, int w, int h, const std::string& path) {
     SDL_SaveBMP(surf, file.c_str());
     SDL_DestroySurface(surf);
   }
+  return motion;
 }
 
 }  // namespace
@@ -138,7 +143,9 @@ void PresentFrame(gfx::Device& dev, int w, int h) {
     std::lock_guard<std::mutex> l(g_shot_mu);
     requested.swap(g_shot_path);
   }
-  if (!requested.empty()) SaveFrame(dev, w, h, requested);
+  if (!requested.empty()) {
+    if (SaveFrame(dev, w, h, requested)) WarnF("gfx: motion shot %d %s\n", frame, requested.c_str());
+  }
   // Loading screens present without pumping messages; keep answering the
   // window system (compositor pings) so the window does not look hung.
   // Events are only queued for the game, as Windows would.
@@ -329,6 +336,13 @@ std::unique_ptr<gfx::Device> CreateGfxDevice(SDL_Window* w) {
   if (const char* e = Env("RT_OCCLUSION"); e && *e == '0') rt.occlusion_radius = 0.0f;
   rt.bounce_distance = Game().ray_occlusion_consumer ? Game().ray_bounce_distance : 0.0f;
   if (rt.mode != RayTracing::Mode::Off) d->SetRayTracing(rt);
+  auto enabled = [](const char* name) {
+    const char* e = Env(name);
+    return e && *e == '1';
+  };
+  d->SetTemporalInputs(enabled("MFX_REACTIVE"), enabled("OBJECT_MOTION"), enabled("MFX_SAMPLING"),
+                       Game().world_register, enabled("SHOT_MOTION") && enabled("SHOT_SCENE"),
+                       enabled("SHOT_REFERENCE"), enabled("SHOT_OWNERS"));
   // <ID>_NO_BC=1: DXT decoded on upload, as on a GPU without BC sampling.
   if (const char* e = Env("NO_BC"); e && *e == '1') d->DecodeDxtOnUpload();
   return d;

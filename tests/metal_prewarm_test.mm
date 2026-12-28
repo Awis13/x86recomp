@@ -1,6 +1,7 @@
 // PrewarmCaches (gfx/prewarm.h) on a cache folder of its own: an MSL
 // cache and pipeline recipes as a game's runs leave them (a lean recipe
-// among them, and one whose shader was not kept), then:
+// among them, one whose vertex shader has precise math, and one whose
+// shader was not kept), then:
 // - PrewarmNeeded says so; PrewarmCaches builds them all, its progress
 //   reaching the total; afterwards nothing is needed, and the pipeline
 //   archive finds every pipeline built as the game builds it;
@@ -28,6 +29,7 @@
 #include "runtime/gfx/metal_archive.h"
 #include "runtime/gfx/metal_cache.h"
 #include "runtime/gfx/prewarm.h"
+#include "runtime/gfx/temporal_motion.h"
 
 namespace {
 
@@ -41,7 +43,9 @@ void Check(bool ok, const char* what) {
   }
 }
 
-constexpr uint64_t kVs = 1, kPs = 100;  // shaders' hashes: the vertex one, pixel ones from kPs
+// Shaders' hashes: the vertex one, the one with precise math (kPreciseVs),
+// pixel ones from kPs.
+constexpr uint64_t kVs = 1, kVsPrecise = 2, kPs = 100;
 
 std::string VertexMsl() {
   return R"(#include <metal_stdlib>
@@ -50,6 +54,19 @@ struct V { float4 pos [[position]]; };
 vertex V main0(uint id [[vertex_id]]) {
   V o;
   o.pos = float4(float(id & 1), float(id >> 1), 0.0, 1.0);
+  return o;
+}
+)";
+}
+
+// Its code differs with the math mode.
+std::string PreciseVertexMsl() {
+  return R"(#include <metal_stdlib>
+using namespace metal;
+struct V { float4 pos [[position]]; };
+vertex V main0(uint id [[vertex_id]], constant float4* c [[buffer(0)]]) {
+  V o;
+  o.pos = sin(c[id] * c[1] + c[2]) * c[3] + c[4];
   return o;
 }
 )";
@@ -81,7 +98,8 @@ PipelineRecipe Recipe(uint64_t ps, bool lean) {
 }
 
 // A cache folder with `n` pixel shaders: a recipe for each (the first also
-// lean), and one for a pixel shader not kept.
+// lean), the precise vertex shader's with and without kPreciseVs (default
+// math first), and one for a pixel shader not kept.
 std::string MakeCache(int n, std::vector<PipelineRecipe>* recipes) {
   char tmpl[1024];
   std::snprintf(tmpl, sizeof tmpl, "%s/metal_prewarm_test.XXXXXX", NSTemporaryDirectory().UTF8String);
@@ -95,11 +113,17 @@ std::string MakeCache(int n, std::vector<PipelineRecipe>* recipes) {
     std::fwrite(text.data(), 1, len, f);
   };
   put(kVs, VertexMsl());
+  put(kVsPrecise, PreciseVertexMsl());
   for (int i = 0; i < n; i++) put(kPs + uint64_t(i), PixelMsl(i));
   std::fclose(f);
   recipes->clear();
   for (int i = 0; i < n; i++) recipes->push_back(Recipe(kPs + uint64_t(i), false));
   recipes->push_back(Recipe(kPs, true));
+  for (uint8_t precise : {uint8_t(0), kPreciseVs}) {
+    recipes->push_back(Recipe(kPs, false));
+    recipes->back().vs = kVsPrecise;
+    recipes->back().key.lean = precise;
+  }
   f = std::fopen(RecipeFile(dir).c_str(), "wb");
   for (const PipelineRecipe& r : *recipes) std::fwrite(&r, sizeof r, 1, f);
   const PipelineRecipe lost = Recipe(9999, false);  // its shader not kept: skipped
@@ -196,9 +220,9 @@ int main() {
           },
           cancel, dir);
       Check(r == PrewarmResult::Done, "done");
-      // 1 vertex + 3 pixel + 1 lean function, 4 pipelines (none of other
+      // 3 vertex + 3 pixel + 1 lean function, 6 pipelines (none of other
       // generations).
-      Check(last_total == 9 && last_done == 9 && calls == 10 && pipelines, "progress reaches the total");
+      Check(last_total == 13 && last_done == 13 && calls == 14 && pipelines, "progress reaches the total");
       Check(!Exists(dir + "/metal-msl-v1.bin") && !Exists(dir + "/metal-pipelines-v1.bin") &&
                 Exists(dir + "/metal-msl-v9-0000000000000000.bin"),
             "other generations' files removed once unused for 30 days, not before");
@@ -214,18 +238,21 @@ int main() {
       a->WaitLoaded();
       size_t found_all = 0;
       for (const PipelineRecipe& rc : recipes) {
-        const bool lean = rc.key.lean & kLeanPs;
-        auto fn = [&](uint64_t h, bool vertex, bool full) {
-          std::string text = h == kVs ? VertexMsl() : PixelMsl(int(h - kPs));
+        const bool lean = rc.key.lean & kLeanPs, precise = rc.key.lean & kPreciseVs;
+        auto fn = [&](uint64_t h, bool vertex, bool full, bool precise = false) {
+          std::string text = h == kVs ? VertexMsl() : h == kVsPrecise ? PreciseVertexMsl() : PixelMsl(int(h - kPs));
           const bool has_lean = MetalLeanMacros(&text, vertex);
           id<MTLLibrary> lib = [dev newLibraryWithSource:@(text.c_str())
-                                                 options:has_lean ? LeanMslOptions(full) : nil
+                                                 options:precise    ? TemporalPositionOptions()
+                                                         : has_lean ? LeanMslOptions(full)
+                                                                    : nil
                                                    error:nil];
           return [lib newFunctionWithName:@"main0"];
         };
         NSError* e = nil;
         bool found = false;
-        a->Build(DescribePipeline(rc.key, fn(rc.vs, true, true), fn(rc.ps, false, !lean)), ArchiveKey(rc), &e, &found);
+        a->Build(DescribePipeline(rc.key, fn(rc.vs, true, true, precise), fn(rc.ps, false, !lean)), ArchiveKey(rc), &e,
+                 &found);
         found_all += found;
       }
       Check(found_all == recipes.size(), "the archive finds every pipeline");

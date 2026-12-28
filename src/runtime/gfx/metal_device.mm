@@ -99,6 +99,8 @@
 #include "runtime/gfx/rt_occlusion.h"
 #include "runtime/gfx/rt_reflection.h"
 #include "runtime/gfx/rt_scene.h"
+#include "runtime/gfx/temporal_camera.h"
+#include "runtime/gfx/temporal_motion.h"
 #include "runtime/gfx/rt_shadow.h"
 #include "runtime/gfx/shader_compile.h"
 #include "runtime/hlsl/capture_position.h"
@@ -345,15 +347,6 @@ fragment float4 quad_alpha_hdr_fs(QuadOut in [[stage_in]], texture2d<float> tex 
   const float3 straight = c.a > 0.0 ? c.rgb / c.a : float3(0.0);
   return float4(srgb_to_linear(straight) * c.a, c.a);
 }
-// A triangle over the whole target; uv 0..1 from the top left.
-struct TriOut { float4 pos [[position]]; float2 uv; };
-vertex TriOut tri_vs(uint vid [[vertex_id]]) {
-  float2 t = float2((vid << 1) & 2, vid & 2);
-  TriOut o;
-  o.pos = float4(t * 2.0 - 1.0, 0.0, 1.0);
-  o.uv = float2(t.x, 1.0 - t.y);
-  return o;
-}
 // A depth buffer copied to one of another size (nearest).
 struct DepthOut { float d [[depth(any)]]; };
 fragment DepthOut depth_copy_fs(TriOut in [[stage_in]], depth2d<float> src [[texture(0)]],
@@ -362,23 +355,6 @@ fragment DepthOut depth_copy_fs(TriOut in [[stage_in]], depth2d<float> src [[tex
   o.d = src.sample(s, in.uv);
   return o;
 }
-// Motion from the camera alone: each pixel's point (from its depth) where
-// the last frame's camera saw it, in texture coordinates (previous - now).
-// m: this frame's clip space (the depth as stored) to the last frame's.
-// The depth is copied in the same pass (MetalFX's depth input: the
-// scene's own may have stencil).
-struct MotionOut { float2 mv [[color(0)]]; float d [[depth(any)]]; };
-fragment MotionOut motion_fs(TriOut in [[stage_in]], depth2d<float> depth [[texture(0)]],
-                             constant float4x4& m [[buffer(0)]]) {
-  float d = depth.read(uint2(in.pos.xy));
-  float4 prev = m * float4(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0, d, 1.0);
-  float2 p = prev.xy / prev.w;
-  MotionOut o;
-  o.mv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5) - in.uv;
-  o.d = d;
-  return o;
-}
-
 // Temporal antialiasing (RECOMP_UPSCALER=taa), one pass at the back
 // buffer's size. The history is reprojected by the camera (motion from the
 // nearest depth around the pixel, so edges move with their foreground),
@@ -588,9 +564,9 @@ class MetalDevice final : public Device {
       MakeSpareChunks(kSlots);
 
       NSError* err = nil;
-      id<MTLLibrary> lib = [dev_ newLibraryWithSource:@((std::string(kOutputCurveMsl) + kAutoHdrMsl + kInternalMsl + kRcasMsl).c_str())
-                                                options:nil
-                                                  error:&err];
+      const std::string source =
+          std::string(kOutputCurveMsl) + kAutoHdrMsl + kTemporalCameraMsl + kInternalMsl + kRcasMsl;
+      id<MTLLibrary> lib = [dev_ newLibraryWithSource:@(source.c_str()) options:nil error:&err];
       if (!lib) FatalF("gfx: the device's own shaders: %s", err.localizedDescription.UTF8String);
       internal_lib_ = lib;
       SetUpAheadLanes();
@@ -766,6 +742,7 @@ class MetalDevice final : public Device {
   ~MetalDevice() override {
     if (!dev_) return;
     NoteRtLightDevice(this, false);
+    if (objects_) NoteDrawOwners(false);
     if (shadow_masker_) NoteRayTracedShadows(false);
     if (reflector_) NoteRayTracedReflections(false);
     if (rt_forward_) {
@@ -1508,6 +1485,71 @@ class MetalDevice final : public Device {
     ReadTexture(front_, bb_w_, bb_h_, 0, r, dst, pitch, fmt);
   }
 
+  // The synchronous front-buffer readback has already drained the queue.
+  // Diagnostic shots only. Store actual inputs, including the camera
+  // reprojection so a reader can distinguish object from camera motion.
+  bool SaveMotion(const char* path) override {
+    std::lock_guard<std::recursive_mutex> l(mu_);
+    if (!motion_presented_ || !motion_tex_ || !fx_depth_) return false;
+    const uint32_t w = uint32_t(motion_tex_.width), h = uint32_t(motion_tex_.height);
+    const size_t pixels = size_t(w) * h;
+    const bool mask = reactive_tex_ != nil;
+    auto buf = [dev_ newBufferWithLength:pixels * (mask ? 9 : 8) options:MTLResourceStorageModeShared];
+    if (!buf) return false;
+    auto cmd = [queue_ commandBuffer];
+    auto blit = [cmd blitCommandEncoder];
+    auto copy = [&](id<MTLTexture> tex, size_t offset, size_t bpp) {
+      [blit copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:offset
+      destinationBytesPerRow:w * bpp destinationBytesPerImage:pixels * bpp];
+    };
+    id<MTLBuffer> scene = nil;
+    if (scene_presented_ && scene_shot_) {
+      const NSUInteger sw = scene_shot_.width, sh = scene_shot_.height;
+      scene = [dev_ newBufferWithLength:sw * sh * 4 options:MTLResourceStorageModeShared];
+      if (scene)
+        [blit copyFromTexture:scene_shot_ sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(sw, sh, 1) toBuffer:scene destinationOffset:0
+          destinationBytesPerRow:sw * 4 destinationBytesPerImage:sw * sh * 4];
+    }
+    copy(motion_tex_, 0, 4);
+    copy(fx_depth_, pixels * 4, 4);
+    if (mask) copy(reactive_tex_, pixels * 8, 1);
+    [blit endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if (cmd.status != MTLCommandBufferStatusCompleted) return false;
+    bool saved = false;
+    if (FILE* f = std::fopen(path, "wbx")) {
+      // Width, height, mask present and temporal reset, then 16 floats
+      // (column-major), RG16Float UV, Depth32Float, optional R8Unorm.
+      const uint32_t header[] = {w, h, mask, motion_reset_};
+      saved = std::fwrite(header, 1, sizeof header, f) == sizeof header &&
+              std::fwrite(motion_camera_, 1, sizeof motion_camera_, f) == sizeof motion_camera_ &&
+              std::fwrite(buf.contents, 1, buf.length, f) == buf.length;
+      saved = std::fclose(f) == 0 && saved;
+      if (scene) {
+        if (FILE* output = std::fopen((std::string(path) + ".scene").c_str(), "wbx")) {
+          std::fwrite(&scene_header_, 1, sizeof scene_header_, output);
+          std::fwrite(scene.contents, 1, scene.length, output);
+          std::fclose(output);
+          if (owner_shots_) {
+            for (const auto& a : shot_owners_)
+              WarnF("gfx: shot owner %llu %016llX draws %u triangles %u new %u reused %u matched %u\n",
+                    (unsigned long long)scene_header_.serial, (unsigned long long)a.owner,
+                    a.draws, a.triangles, a.new_draws, a.reused_new, a.matched);
+          }
+          if (shot_phase_ == ShotPhase::Warm && shot_scaler_ && !motion_reset_) {
+            shot_anchor_ = scene_header_.serial;
+            shot_phase_ = ShotPhase::Middle;
+            WarnF("gfx: reference A %llu\n", (unsigned long long)shot_anchor_);
+          }
+        }
+      }
+    }
+    return saved;
+  }
+
   void PresentFront() override {
     std::lock_guard<std::recursive_mutex> l(mu_);
     Settle();
@@ -1685,8 +1727,9 @@ class MetalDevice final : public Device {
       // upscaler (off, SMAA: no composite) there is none, and all is lifted.
       const int hdr_mode = upscaler_ == Upscaler::Off || upscaler_ == Upscaler::Smaa ? 2 : hdr_snap_ ? 1 : 0;
       hdr_snap_ = false;
+      const uint64_t display_serial = serial_;
       Rec([=, this] {
-        Show(shown, bw, bh, t_present, scene, hdr_mode);
+        Show(shown, bw, bh, t_present, scene, hdr_mode, display_serial);
         if (rec) RecordFrame(rec, shown, bw, bh, rec_mask, rec_frame, t_present);
       });
       // The frame's local lights are over with it (SetRtLights).
@@ -1737,6 +1780,12 @@ class MetalDevice final : public Device {
     const uint64_t record_ns = span > c.later_wait_ns ? span - c.later_wait_ns : 0;
     FrameLogLine("c %llu %.3f %.3f %.3f %.3f %.3f", (unsigned long long)serial_, double(c.slot_wait_ns) * 1e-6,
                  double(record_ns) * 1e-6, note_ns * 1e-6, double(c.snapshot_ns) * 1e-6, double(c.rt_end_ns) * 1e-6);
+    if (objects_) {
+      const auto& m = c.motion;
+      FrameLogLine("o %llu %u %u %u %u %u %u %u %u %.4f %.4f %u", (unsigned long long)serial_,
+                   m.draws, m.vertices, m.matched, m.draws - m.matched, m.ambiguous, m.dropped,
+                   c.pack_failed, c.reference, c.capture_ns * 1e-6, c.match_ns * 1e-6, m.owned);
+    }
     FrameLogRay r;
     r.fwd_draws = c.fwd_draws;
     if (rt_) {
@@ -2081,9 +2130,41 @@ class MetalDevice final : public Device {
     if (rt_world_ < 0) WarnF("gfx: ray tracing: the game's world matrix register is not known: no draw is taken\n");
   }
 
+  void SetTemporalInputs(bool reactive, bool motion, bool sampling, int world_register, bool scene_shots,
+                         bool reference, bool owner_stats) override {
+    std::lock_guard<std::recursive_mutex> l(mu_);
+    if (!(reactive || motion || sampling || scene_shots)) return;
+    if (upscaler_ != Upscaler::MetalFX) return WarnF("gfx: temporal inputs require the MetalFX temporal scaler\n");
+    temporal_inputs_ = true;
+    scene_shots_ = scene_shots;
+    owner_shots_ = scene_shots && owner_stats;
+    if (scene_shots && reference) shot_phase_ = ShotPhase::Warm;
+    if (sampling) {
+      sampling_ = TemporalSampling(render_scale_);
+      std::fprintf(stderr, "gfx: MetalFX sampling: %d phases, material LOD bias %.3f\n",
+                   sampling_.phases, sampling_.bias);
+    }
+    if (@available(macOS 14.4, iOS 17.4, tvOS 27.2, *)) reactive_ = reactive;
+    if (reactive && !reactive_) WarnF("gfx: reactive mask unsupported on this OS\n");
+    if (!reactive_ && !motion) return;
+    if (world_register < 0 || world_register > 252)
+      return WarnF("gfx: no world register for temporal object capture\n");
+    auto objects = std::make_unique<TemporalMotion>();
+    if (!objects->Init(dev_)) return WarnF("gfx: object motion unavailable, keeping camera motion\n");
+    motion_world_ = world_register;
+    motion_enabled_ = motion;
+    objects_ = std::move(objects);
+    NoteDrawOwners(true);
+  }
+
+  bool WantsLightingBoundary() const override {
+    std::lock_guard<std::recursive_mutex> l(mu_);
+    return reactive_ || motion_enabled_;
+  }
+
   bool TracksBufferContents() const override {
     std::lock_guard<std::recursive_mutex> l(mu_);
-    return rt_ != nullptr;
+    return rt_ != nullptr || (objects_ && (motion_enabled_ || reactive_));
   }
 
   bool RayTracingOn() const override {
@@ -2195,9 +2276,8 @@ class MetalDevice final : public Device {
   void SetRayDenoise(ShaderId sid, const RayDenoise& d) override {
     std::lock_guard<std::recursive_mutex> l(mu_);
     auto it = shaders_.find(sid);
-    // (Without the denoiser, the post-processing's inputs only: where the
-    // reflections keep the lit scene for their screen-space march.)
-    if ((!denoiser_ && !(reflector_ && d.post_input)) || it == shaders_.end() ||
+    // Reflections use post inputs. Temporal scaling uses the start of lighting.
+    if ((!denoiser_ && !(d.post_input ? bool(reflector_) : WantsLightingBoundary())) || it == shaders_.end() ||
         it->second.stage != hlsl::Stage::Pixel)
       return;
     Shader& sh = it->second;
@@ -2379,9 +2459,11 @@ class MetalDevice final : public Device {
       // holds the scene's MSL of another build).
       const bool forward =
           !vertex && (prog.ray_reflection_sampler >= 0 || prog.ray_shadow_sampler >= 0) && rt_forward_;
-      // (A capture variant's MSL is made with other options: its own hash.)
+      // Shader and pipeline caches must distinguish position math modes.
+      const bool precise = vertex && objects_;
       const uint64_t hash =
-          Fnv64(glsl.data(), glsl.size()) ^ uint64_t(prog.stage) ^ (capture ? 0x6361707475726531ull : 0);
+          Fnv64(glsl.data(), glsl.size()) ^ uint64_t(prog.stage) ^ (capture ? 0x6361707475726531ull : 0) ^
+          (precise ? 0x7072656369736531ull : 0);
       // RECOMP_SHADER_DUMP=dir: each translated shader's GLSL, by hash.
       if (const char* dir = std::getenv("RECOMP_SHADER_DUMP")) {
         char path[1024];
@@ -2396,8 +2478,8 @@ class MetalDevice final : public Device {
       sh.ray_shadow_sampler = prog.ray_shadow_sampler;
       sh.varyings = hlsl::VaryingMask(prog);
       // Pixel shaders' for their variants; vertex shaders' (for their
-      // capture variants) while the ray-traced scene is on.
-      if (!vertex || (rt_ && !capture)) sh.program = std::make_shared<const hlsl::Program>(prog);
+      // capture variants) when tracing rays or tracking object motion.
+      if (!vertex || ((rt_ || objects_) && !capture)) sh.program = std::make_shared<const hlsl::Program>(prog);
       sh.capture_none = capture;  // (no variant of a variant)
       // The MSL comes from earlier runs when it can (CompileShader); a
       // shader to be given ray queries has it now (translated here if not),
@@ -2438,7 +2520,7 @@ class MetalDevice final : public Device {
       const bool now = !shared && (capture || !lazy_ || (recipe_by_shader_.count(hash) && lanes_.empty()));
       Compiled c;
       if (now) {
-        c = CompileShader(dev_, glsl, vertex, capture, forward, msl, translated, false);
+        c = CompileShader(dev_, glsl, vertex, capture, precise, forward, msl, translated, false);
         if (capture && !c.error.empty())
           return CaptureFailed(hash, c.error_stage, c.error_log.c_str());
       }
@@ -2456,9 +2538,9 @@ class MetalDevice final : public Device {
       } else if (waiters_.Add(hash, sid)) {
         // The first of its translation: a job (the others wait for it).
         id<MTLDevice> dev = dev_;
-        shader_jobs_.Add(hash, [dev, glsl = std::move(glsl), vertex, forward, msl = std::move(msl),
+        shader_jobs_.Add(hash, [dev, glsl = std::move(glsl), vertex, precise, forward, msl = std::move(msl),
                                 translated](bool on_lane) {
-          return CompileShader(dev, glsl, vertex, false, forward, msl, translated, on_lane);
+          return CompileShader(dev, glsl, vertex, false, precise, forward, msl, translated, on_lane);
         });
         if ((ahead && prefetching_) || recipe_by_shader_.count(hash)) Prefetch(hash);
       }
@@ -2564,7 +2646,8 @@ class MetalDevice final : public Device {
   // made on AheadQueue, and the pipeline's first compile misses it). Any
   // thread: only `dev` of the device is used.
   static Compiled CompileShader(id<MTLDevice> dev, const std::string& glsl, bool vertex, bool capture,
-                                bool forward, std::shared_ptr<const std::string> cached, bool fresh, bool lean) {
+                                bool precise, bool forward, std::shared_ptr<const std::string> cached, bool fresh,
+                                bool lean) {
     @autoreleasepool {
       Compiled c;
       if (cached && !fresh) c.from = cached;
@@ -2596,7 +2679,8 @@ class MetalDevice final : public Device {
           msl = *c.plain;
           c.has_lean = false;
           err = nil;
-          lib = [dev newLibraryWithSource:@(msl.c_str()) options:nil error:&err];
+          MTLCompileOptions* options = precise ? TemporalPositionOptions() : nil;
+          lib = [dev newLibraryWithSource:@(msl.c_str()) options:options error:&err];
         } else {
           RtForwardBuild b = RtForwardCompile(*c.plain, forward, CompileMsl, (__bridge void*)dev);
           c.patch_error = b.patch_error ? b.patch_error.localizedDescription.UTF8String : "";
@@ -2938,6 +3022,7 @@ class MetalDevice final : public Device {
     // The lit scene's guides at the lighting, its denoise before the
     // post-processing reads it (compute work, as the traces).
     if (dn_on_ && (ps.denoise_guides || ps.denoise_input)) DenoiseAt(d, ps);
+    if (ps.denoise_guides && reactive_ && !scaler_failed_ && !lighting_seen_) TemporalLighting();
     ShaderId ps_id = (ps.varyings & ~vs.varyings) ? PixelShaderFor(d.ps, pit->second, vs.varyings) : d.ps;
     // Whether the draw needs the pass's depth buffer attached (BareDraw): it
     // tests or writes depth or stencil, or its pixel shader may have ray
@@ -3031,6 +3116,7 @@ class MetalDevice final : public Device {
     const bool ps_lean = drawn_ps.has_lean;
     if (ps_lean && (!rs_[15] || rs_[25] == 8)) pk.lean |= kLeanPs;
     if (drawn_ps.rt_forward) pk.lean |= kRtForwardPs;
+    if (objects_) pk.lean |= kPreciseVs;
     BindPipeline(pk);
 
     // Depth and stencil.
@@ -3202,6 +3288,7 @@ class MetalDevice final : public Device {
         [enc_ drawPrimitives:type vertexStart:0 vertexCount:n];
       });
     }
+    if (objects_) CaptureMotion(d, vs, st, false);
     if (cap.vs) RtCaptureTimed(cap, false, d.base_vertex, timed);
     AfterDraw();
   }
@@ -3219,6 +3306,8 @@ class MetalDevice final : public Device {
   enum class Upscaler { Off, Bilinear, MetalFX, MetalFXSpatial, Taa, Smaa, Denoise };
   // Temporal: the scene is jittered and resolved with its history.
   bool Temporal() const {
+    // The experimental paths stop jittering if the scaler fell back to bilinear.
+    if (temporal_inputs_ && scaler_failed_) return false;
     return upscaler_ == Upscaler::MetalFX || upscaler_ == Upscaler::Taa || upscaler_ == Upscaler::Denoise;
   }
   // The scene at the back buffer's size, its composite the back buffer
@@ -5467,10 +5556,10 @@ class MetalDevice final : public Device {
   // With `reversed`, mf takes the depth as stored (1 - d, reversed_z.h):
   // R * m, R taking (x, y, 1 - d, 1) to (x, y, d, 1).
   bool CameraMotion(float mf[16], bool reversed) {
-    double inv[16], m[16];
-    const bool moved = have_prev_ && Invert4(vp_cur_, inv);
-    if (moved) Mul4(inv, vp_prev_, m);
-    for (int i = 0; i < 16; i++) mf[i] = moved ? float(m[i]) : (i % 5 == 0 ? 1.0f : 0.0f);
+    const TemporalCamera camera(vp_cur_, have_prev_ && !fx_reset_ ? vp_prev_ : nullptr);
+    temporal_resolved_ = camera.valid;
+    const double* m = camera.transform;
+    for (int i = 0; i < 16; i++) mf[i] = camera.reproject ? float(m[i]) : (i % 5 == 0 ? 1.0f : 0.0f);
     if (reversed)
       for (int k = 0; k < 4; k++) {
         mf[12 + k] += mf[8 + k];
@@ -5481,7 +5570,7 @@ class MetalDevice final : public Device {
       const double d = std::clamp(20.0, n * 2.0, f * 0.5);
       cut_z = f / (f - n) * (1.0 - n / d);
     }
-    const bool reset = fx_reset_ || !have_prev_ || (moved && CameraCut(m, cut_z));
+    const bool reset = !camera.reproject || CameraCut(m, cut_z);
     fx_reset_ = false;
     return reset;
   }
@@ -5547,6 +5636,97 @@ class MetalDevice final : public Device {
     [e endEncoding];
   }
 
+  // Capture real post-animation positions, while the draw's vertex inputs
+  // are still bound. Include tagged and skinned depth writers in the main
+  // view. Buffer identities and versions identify the mesh across frames.
+  void CaptureMotion(const ShaderDraw& d, const Shader& vs, const VsState& st, bool in_place) {
+    if ((!motion_enabled_ && !reactive_) || (!vs.blend && !d.motion_group && !d.motion_tracked) || !jitter_draw_ || !rs_[7] || !rs_[14] || !scene_depth_ ||
+        scene_depth_ != pass_.depth || composited_ || !d.vs_float || d.instanced || d.prim < 4 || d.prim > 6 ||
+        rs_[8] != 3 || st.clip_mask[0] || AsFloat(rs_[175]) != 0 || AsFloat(rs_[195]) != 0 || rs_[47] ||
+        viewport_.x || viewport_.y || int(viewport_.width) != pass_.w || int(viewport_.height) != pass_.h ||
+        viewport_.min_z != 0 || viewport_.max_z != 1 || vs.pos_slot < 0 || uint32_t(vs.pos_slot) >= d.input_count)
+      return;
+    const uint64_t start = frame_log_ ? NowNs() : 0;
+    CaptureMotionMesh(d, vs, st, in_place);
+    if (frame_log_) frame_log_counts_.capture_ns += NowNs() - start;
+  }
+
+  void CaptureMotionMesh(const ShaderDraw& d, const Shader& vs, const VsState& st, bool in_place) {
+    const auto& input = d.inputs[vs.pos_slot];
+    if (input.stream >= 16 || input.type >= 17) return;
+    const auto& pos = d.streams[input.stream];
+    if (!pos.data || !pos.version || pos.dynamic || !pos.stride ||
+        (d.indices && (!d.index_version || d.index_dynamic))) return;
+    RtGeometry g;
+    g.prim = d.prim;
+    g.primitives = d.primitives;
+    g.base_vertex = d.base_vertex;
+    g.indices = d.indices;
+    g.index_size = d.index_size;
+    RtMeshKey k;
+    const int64_t lo = int64_t(d.base_vertex) + d.min_index;
+    if (!rt_range_memo_.Range(g, d.index_buffer, d.index_version, d.index_offset, &k.min_index, &k.vertex_count) ||
+        (!in_place && d.indices && (int64_t(k.min_index) < lo ||
+                                    int64_t(k.min_index) + k.vertex_count > lo + d.vertex_count))) return;
+    const uint64_t last = uint64_t(k.min_index) + k.vertex_count - 1;
+    if (last >= pos.size || last * pos.stride + input.offset + RtAttributeBytes(input.type) > pos.size) return;
+    k.vertex_version = pos.version;
+    k.vertex_buffer = pos.buffer;
+    k.vertex_offset = pos.buffer_offset;
+    k.stride = pos.stride;
+    k.offset = input.offset;
+    k.type = uint16_t(input.type);
+    k.index_version = d.indices ? d.index_version : 0;
+    k.index_buffer = d.indices ? d.index_buffer : 0;
+    k.index_offset = d.indices ? d.index_offset : 0;
+    k.index_size = d.indices ? uint16_t(d.index_size) : 0;
+    k.base_vertex = d.base_vertex;
+    k.prim = d.prim;
+    k.primitives = d.primitives;
+    Shader& mvs = shaders_.at(d.vs);
+    ShaderId capture = CaptureShaderFor(mvs);
+    if (!capture) return;
+    TemporalMotion::Pose pose{{}, vs.hash, vs.blend, d.motion_group, d.motion_owner};
+    const int bone = vs.rel_const_base;
+    for (int j = 0; j < 3; j++) {
+      pose.origin[j] = d.vs_float[motion_world_ + 3][j];
+      if (vs.blend && bone >= 0 && bone <= 253) pose.origin[j] += d.vs_float[bone + j][3];
+    }
+    TemporalMotion::Raster raster{};
+    std::memcpy(raster.pixel, st.pixel, sizeof st.pixel);
+    std::memcpy(raster.depth, st.depth, sizeof st.depth);
+    raster.depth[3] = float(st.clip_mask[1]);
+    raster.cull = rs_[22] == 2 ? MTLCullModeFront : rs_[22] == 3 ? MTLCullModeBack : MTLCullModeNone;
+    RtCaptureSlot slot = objects_->Add(k, g, pose, raster);
+    if (slot.buf)
+      RtCaptureDraw({capture, mvs.capture_pipe, slot, k.min_index, k.vertex_count}, in_place, d.base_vertex);
+  }
+
+  // Keep the depth at deferred lighting. Later depth writes identify
+  // forward surfaces for which camera-only reprojection is unreliable.
+  // Never reuse a snapshot from another frame or another depth buffer.
+  void TemporalLighting() {
+    id<MTLTexture> depth = scene_depth_;
+    if (!depth || !HaveCamera() || !pass_.targets || pass_.color[0].width != depth.width ||
+        pass_.color[0].height != depth.height || !(depth.usage & MTLTextureUsageShaderRead))
+      return;
+    if (reference_.width != depth.width || reference_.height != depth.height) {
+      auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                   width:depth.width height:depth.height mipmapped:NO];
+      td.storageMode = MTLStorageModePrivate;
+      td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+      if (reference_) Keep(reference_);
+      reference_ = [dev_ newTextureWithDescriptor:td];
+      if (!reference_) return;
+    }
+    end_why_ = PassWhy::Compute;
+    if (RtShadowSettlesClear(clear_flags_, depth == pass_.depth)) Settle();
+    EndEncoders();
+    EnsureFrame();
+    CopyDepth(depth, reference_);
+    lighting_seen_ = depth;
+  }
+
   // The upscaler for low_color_'s size to the back buffer's, and its
   // inputs' textures. False if MetalFX cannot (bilinear then). It writes
   // into the back buffer itself where that allows (made so for MetalFX),
@@ -5568,7 +5748,39 @@ class MetalDevice final : public Device {
       sd.inputHeight = ih;
       sd.outputWidth = NSUInteger(bb_w_);
       sd.outputHeight = NSUInteger(bb_h_);
-      id<MTLFXTemporalScaler> sc = [sd newTemporalScalerWithDevice:dev_];
+      id<MTLFXTemporalScaler> sc = nil;
+      if (reactive_tex_) Keep(reactive_tex_);
+      reactive_tex_ = nil;
+      if (@available(macOS 14.4, iOS 17.4, tvOS 27.2, *)) {
+        if (reactive_) {
+          sd.reactiveMaskTextureEnabled = YES;
+          sd.reactiveMaskTextureFormat = MTLPixelFormatR8Unorm;
+          sc = [sd newTemporalScalerWithDevice:dev_];
+          if (sc) {
+            auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                                         width:iw height:ih mipmapped:NO];
+            td.storageMode = MTLStorageModePrivate;
+            // (rt_denoise.mm: an SDK before 27 declares only the old name.)
+            MTLTextureUsage usage;
+#if defined(__MAC_27_0)
+            if (@available(macOS 27.0, iOS 27.0, tvOS 27.2, *))
+              usage = sc.reactiveMaskTextureUsage;
+            else
+#endif
+              usage = sc.reactiveTextureUsage;
+            td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | usage;
+            reactive_tex_ = [dev_ newTextureWithDescriptor:td];
+          }
+          if (!reactive_tex_) {
+            WarnF("gfx: MetalFX reactive mask unavailable, continuing without it\n");
+            sd.reactiveMaskTextureEnabled = NO;
+            sd.reactiveMaskTextureFormat = MTLPixelFormatInvalid;
+            sc = nil;
+            reactive_ = false;
+          }
+        }
+      }
+      if (!sc) sc = [sd newTemporalScalerWithDevice:dev_];
       if (!sc) {
         WarnF("gfx: MetalFX temporal scaler %lux%lu -> %dx%d unavailable: bilinear\n", (unsigned long)iw,
               (unsigned long)ih, bb_w_, bb_h_);
@@ -5580,6 +5792,12 @@ class MetalDevice final : public Device {
       sc.depthReversed = NO;
       for (id o : {(id)scaler_, (id)motion_tex_, (id)fx_depth_, (id)fx_out_})
         if (o) Keep(o);
+      if (shot_scaler_) Keep(shot_scaler_);
+      shot_scaler_ = nil;
+      if (shot_phase_ == ShotPhase::Warm) {
+        shot_scaler_ = [sd newTemporalScalerWithDevice:dev_];
+        if (!shot_scaler_) WarnF("gfx: reference scaler unavailable\n");
+      }
       scaler_ = sc;
       fx_out_ = nil;
       auto tex = [&](MTLPixelFormat pf, NSUInteger w, NSUInteger h, MTLTextureUsage usage) {
@@ -5598,7 +5816,7 @@ class MetalDevice final : public Device {
       if (RcasActive(sharpness_) || (backbuffer_.usage & sc.outputTextureUsage) != sc.outputTextureUsage)
         fx_out_ = tex(MTLPixelFormatBGRA8Unorm, NSUInteger(bb_w_), NSUInteger(bb_h_),
                       MTLTextureUsageShaderRead | sc.outputTextureUsage);
-      EnsureMotionPipe();
+      EnsureMotionPipe(reactive_tex_ != nil);
       fx_reset_ = true;
       std::fprintf(stderr, "gfx: MetalFX temporal scaler %lux%lu -> %dx%d%s\n", (unsigned long)iw,
                    (unsigned long)ih, bb_w_, bb_h_, fx_out_ && !RcasActive(sharpness_) ? " (then copied)" : "");
@@ -5611,16 +5829,19 @@ class MetalDevice final : public Device {
 
   // The pass making the camera's motion and a Depth32Float copy of the
   // scene's depth (motion_fs), for MetalFX's scalers.
-  void EnsureMotionPipe() {
-    if (motion_pipe_) return;
+  void EnsureMotionPipe(bool masked = false) {
+    if (masked ? masked_pipe_ : motion_pipe_) return;
     MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
     pd.vertexFunction = [internal_lib_ newFunctionWithName:@"tri_vs"];
-    pd.fragmentFunction = [internal_lib_ newFunctionWithName:@"motion_fs"];
+    pd.fragmentFunction = [internal_lib_ newFunctionWithName:masked ? @"masked_motion_fs" : @"motion_fs"];
+    if (masked) pd.colorAttachments[1].pixelFormat = MTLPixelFormatR8Unorm;
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatRG16Float;
     pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
     NSError* err = nil;
-    motion_pipe_ = [dev_ newRenderPipelineStateWithDescriptor:pd error:&err];
-    if (!motion_pipe_) FatalF("gfx: motion pipeline: %s", err.localizedDescription.UTF8String);
+    auto pipe = [dev_ newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!pipe) FatalF("gfx: motion pipeline: %s", err.localizedDescription.UTF8String);
+    if (masked) masked_pipe_ = pipe;
+    else motion_pipe_ = pipe;
   }
 
   // MetalFX's spatial scaler for low_color_'s size to the back buffer's,
@@ -5951,41 +6172,81 @@ void main() {
       // The depth MetalFX takes is the scene's as stored.
       const bool reversed = ReversedDepth(scene_depth_.pixelFormat);
       const bool reset = CameraMotion(mm.v, reversed);
+      TemporalMotion::Batch batch;
+      if (temporal_inputs_) {
+        motion_written_ = true;
+        motion_reset_ = reset;
+        std::memcpy(motion_camera_, mm.v, sizeof mm.v);
+      }
+      if (objects_ && (motion_enabled_ || reactive_tex_)) {
+        const uint64_t start = frame_log_ ? NowNs() : 0;
+        if (objects_->Match(reset, reactive_tex_ != nil)) {
+          Slice s = Alloc(objects_->IndexBytes(), alignof(uint32_t), false);
+          batch = objects_->Pack(reactive_tex_ != nil, s.buf, s.off, motion_commands_[slot_], !motion_enabled_);
+          if (!batch.count) ++frame_log_counts_.pack_failed;
+        }
+        if (frame_log_) frame_log_counts_.match_ns += NowNs() - start;
+      }
+      const bool measure = batch.count && frame_log_ && (motion_sample_++ % 120 == 0);
       __unsafe_unretained id<MTLTexture> depth = scene_depth_, motion = motion_tex_, fxd = fx_depth_,
                                          out = fx_out_ ? fx_out_ : back;
-      __unsafe_unretained id<MTLRenderPipelineState> mp = motion_pipe_;
+      __unsafe_unretained id<MTLTexture> mask = reactive_tex_, ref = lighting_seen_ == depth ? reference_ : depth;
+      __unsafe_unretained id<MTLRenderPipelineState> mp = mask ? masked_pipe_ : motion_pipe_;
+      if (mask && ref != depth && !mask_reported_) {
+        std::fprintf(stderr, "gfx: MetalFX reactive mask active with lighting depth\n");
+        mask_reported_ = true;
+      }
       __unsafe_unretained id<MTLDepthStencilState> ds = depth_copy_ds_;
-      __unsafe_unretained id<MTLFXTemporalScaler> sc = scaler_;
+      // Feed two independent histories up to A. B uses only the
+      // second one, C resumes the first with A's camera and geometry.
+      const bool midpoint = shot_phase_ == ShotPhase::Middle && shot_scaler_;
+      __unsafe_unretained id<MTLFXTemporalScaler> primary = midpoint ? shot_scaler_ : scaler_;
+      __unsafe_unretained id<MTLFXTemporalScaler> mirror = shot_phase_ == ShotPhase::Warm ? shot_scaler_ : nil;
       const float jx = jitter_[0] * jitter_sign_[0], jy = jitter_[1] * jitter_sign_[1];
       const float mvs = mv_sign_;
       const float con = RcasActive(sharpness_) ? RcasConstant(sharpness_) : 0.0f;
       Rec([=, this] {
         // Motion, and the depth MetalFX takes, in one pass.
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        if (mask) {
+          rp.colorAttachments[1].texture = mask;
+          rp.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+          rp.colorAttachments[1].storeAction = MTLStoreActionStore;
+        }
         rp.colorAttachments[0].texture = motion;
         rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         rp.depthAttachment.texture = fxd;
         rp.depthAttachment.loadAction = MTLLoadActionDontCare;
         rp.depthAttachment.storeAction = MTLStoreActionStore;
+        if (measure) rp.visibilityResultBuffer = batch.Measure(cmd_);
         id<MTLRenderCommandEncoder> e = TimedRender(cmd_, rp, "metalfx motion");
         [e setRenderPipelineState:mp];
         [e setDepthStencilState:ds];
         [e setFragmentTexture:depth atIndex:0];
+        if (mask) [e setFragmentTexture:ref atIndex:1];
         [e setFragmentBytes:mm.v length:sizeof mm.v atIndex:0];
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        batch.Encode(e, rp.visibilityResultBuffer != nil);
         [e endEncoding];
-        sc.colorTexture = low;
-        sc.depthTexture = fxd;
-        sc.motionTexture = motion;
-        sc.outputTexture = out;
-        sc.jitterOffsetX = jx;
-        sc.jitterOffsetY = jy;
-        sc.motionVectorScaleX = mvs * float(lw);
-        sc.motionVectorScaleY = mvs * float(lh);
-        sc.depthReversed = reversed;
-        sc.reset = reset;
-        [sc encodeToCommandBuffer:cmd_];
+        auto upscale = [&](id<MTLFXTemporalScaler> sc) {
+          sc.colorTexture = low;
+          sc.depthTexture = fxd;
+          sc.motionTexture = motion;
+          if (@available(macOS 14.4, iOS 17.4, tvOS 27.2, *)) {
+            if (mask) sc.reactiveMaskTexture = mask;
+          }
+          sc.outputTexture = out;
+          sc.jitterOffsetX = jx;
+          sc.jitterOffsetY = jy;
+          sc.motionVectorScaleX = mvs * float(lw);
+          sc.motionVectorScaleY = mvs * float(lh);
+          sc.depthReversed = reversed;
+          sc.reset = reset;
+          [sc encodeToCommandBuffer:cmd_];
+        };
+        if (mirror) upscale(mirror);
+        upscale(primary);
         TimedMarkerAfter(cmd_, "metalfx upscale", out, gp_scratch_);
         if (out == back) return;
         if (con > 0.0f) return EncodeSharpen(out, back, con);
@@ -6027,7 +6288,34 @@ void main() {
       hdr_snap_ = true;
       Rec([=, this] { HdrSnapshot(back); });
     }
+    if (scene_shots_ && motion_written_) CaptureScene(back);
     BindTarget();  // the back buffer itself now
+  }
+
+  // The resolved scene including sharpening and fog, before the next
+  // draws modify the back buffer. Keep the copy on the same GPU queue.
+  void CaptureScene(id<MTLTexture> back) {
+    if (back.pixelFormat != MTLPixelFormatBGRA8Unorm) return;
+    if (scene_shot_.width != back.width || scene_shot_.height != back.height) {
+      auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:back.pixelFormat
+                                                                 width:back.width height:back.height mipmapped:NO];
+      td.storageMode = MTLStorageModePrivate;
+      if (scene_shot_) Keep(scene_shot_);
+      scene_shot_ = [dev_ newTextureWithDescriptor:td];
+    }
+    if (!scene_shot_) return;
+    __unsafe_unretained id<MTLTexture> src = back, dst = scene_shot_;
+    Rec([=, this] {
+      auto blit = [cmd_ blitCommandEncoder];
+      [blit copyFromTexture:src toTexture:dst];
+      [blit endEncoding];
+    });
+    double n = 0, f = 0;
+    if (!NearFar(vp_cur_, &n, &f)) n = f = 0;
+    scene_header_ = {1, uint32_t(back.width), uint32_t(back.height), uint32_t(ReversedDepth(scene_depth_.pixelFormat)),
+                     serial_, jitter_[0] * jitter_sign_[0], jitter_[1] * jitter_sign_[1], float(n), float(f), {}};
+    for (int i = 0; i < 16; ++i) scene_header_.world_to_clip[i] = float(vp_cur_[i]);
+    scene_written_ = true;
   }
 
   // The volumetric fog (RtFog) over the finished scene in the back buffer,
@@ -6096,8 +6384,36 @@ void main() {
     refl_keep_done_ = false;
     if (upscaler_ == Upscaler::Off) return;
     if (frame_scene_ && !composited_ && pass_.low) Composite();  // never covered: as it is
-    if (have_vp_) std::memcpy(vp_prev_, vp_cur_, sizeof vp_cur_);
+    scene_presented_ = scene_written_ && motion_written_;
+    const bool reference_step = shot_phase_ == ShotPhase::Middle || shot_phase_ == ShotPhase::Last;
+    const bool keep_anchor = shot_phase_ == ShotPhase::Middle && shot_scaler_ && scene_presented_ &&
+                             temporal_resolved_ && !motion_reset_;
+    // The main scaler sat out this frame. Unless its last one is kept as the
+    // previous frame, its history no longer matches the camera and geometry.
+    if (shot_phase_ == ShotPhase::Middle && shot_scaler_ && !keep_anchor) fx_reset_ = true;
+    if (reference_step) {
+      if (scene_presented_ && !motion_reset_ && shot_scaler_)
+        WarnF("gfx: reference %c %llu from %llu\n", keep_anchor ? 'B' : 'C',
+              (unsigned long long)scene_header_.serial, (unsigned long long)shot_anchor_);
+      shot_phase_ = keep_anchor ? ShotPhase::Last : ShotPhase::Off;
+    }
+    scene_written_ = false;
+    motion_presented_ = motion_written_;
+    motion_written_ = false;
+    if (objects_) {
+      if (frame_log_) {
+        frame_log_counts_.motion = objects_->Counters();
+        frame_log_counts_.reference = reactive_tex_ && lighting_seen_ && lighting_seen_ == scene_depth_;
+      }
+      if (owner_shots_ && scene_presented_) objects_->DescribeOwners(shot_owners_);
+      objects_->EndFrame(keep_anchor);
+    }
+    lighting_seen_ = nil;
+    if (have_vp_ && !keep_anchor) std::memcpy(vp_prev_, vp_cur_, sizeof vp_cur_);
+    // Fog also uses the last camera, including on spatial-only paths.
     have_prev_ = have_vp_ && composited_;
+    if (!temporal_resolved_) fx_reset_ = true;
+    temporal_resolved_ = false;
     have_vp_ = false;
     // Where the frame's camera came from (the perf counts), and the first
     // time draws before it gave another, said once.
@@ -6119,8 +6435,9 @@ void main() {
     scene_depth_ = nil;
     // 8 phases for TAA (a short cycle shimmers less when the history is
     // clipped) and the denoiser (Apple's 8 x scale^2 at 1:1), 16 for
-    // MetalFX.
-    jitter_phase_ = (jitter_phase_ + 1) % (FullSizeScene() ? 8 : 16);
+    // MetalFX by default, optionally adjusted for the render scale.
+    if (keep_anchor) return;  // C takes the next jitter phase after A.
+    jitter_phase_ = (jitter_phase_ + 1) % (FullSizeScene() ? 8 : sampling_.phases);
     jitter_[0] = Halton(jitter_phase_ + 1, 2) - 0.5f;
     jitter_[1] = Halton(jitter_phase_ + 1, 3) - 0.5f;
   }
@@ -6736,6 +7053,7 @@ void main() {
         [enc_ drawPrimitives:type vertexStart:start vertexCount:n];
       });
     }
+    if (objects_) CaptureMotion(d, vs, st, true);
   }
 
   // A fan's triangles as a 32-bit index list (vertex numbers before the
@@ -6804,7 +7122,12 @@ void main() {
                                                  t->depth && ReversedDepth(t->tex.pixelFormat))
         pst.alpha[2] |= int32_t(1u << r);
     const float lod_bias = jitter_draw_ && upscaler_ == Upscaler::Taa ? kTaaLodBias : 0.0f;
-    for (uint32_t r = 0; r < 16 && d.sampler_states; r++) pst.bias[r] = AsFloat(d.sampler_states[r][8]) + lod_bias;
+    const bool adjust = jitter_draw_ && sampling_.bias != 0;
+    for (uint32_t r = 0; r < 16 && d.sampler_states; r++) {
+      const Tex* t = adjust && r < ps.samplers ? FindTex(d.textures[r]) : nullptr;
+      const float bias = t && !t->rt && !t->depth && !t->cube && t->levels > 1 ? sampling_.bias : lod_bias;
+      pst.bias[r] = AsFloat(d.sampler_states[r][8]) + bias;
+    }
     pst.vscale[0] = 1.0f / pass_.sx;
     pst.vscale[1] = 1.0f / pass_.sy;
     Uniform(5, &pst, sizeof pst);
@@ -8433,6 +8756,7 @@ void main() {
       // (Recorded with the ray queries or without: drawn now the same way,
       // else no draw would find it.)
       if (bool(k.lean & kRtForwardPs) != shaders_.at(k.ps).rt_forward) continue;
+      if (bool(k.lean & kPreciseVs) != (objects_ != nullptr)) continue;
       NSString* src = nil;  // the pixel shader's MSL, for its lean variant
       if (k.lean & kLeanPs) {
         auto m = msl_cache_.find(r.ps);
@@ -8974,6 +9298,14 @@ void main() {
     DrawAlphaQuad(e, toast_tex_, float(pw), float(ph), Rect{bm.x, bm.y, bm.x + bm.width, bm.y + bm.height});
   }
 
+  // Preserve the legacy display stream and also identify the source
+  // Present. Callbacks can arrive out of order around dropped frames.
+  static void DisplayResult(uint64_t serial, double start, double shown, const char* result) {
+    if (!FrameLogOn()) return;
+    FrameLogLine("s %.4f", shown);
+    if (serial) FrameLogLine("d %llu %.6f %.6f %s", (unsigned long long)serial, start, shown, result);
+  }
+
   // On the encoding thread: the front buffer (bw x bh) to the window,
   // scaled to fit with its aspect kept, black around it (FitRect). Not
   // while the window cannot be seen.
@@ -8981,7 +9313,7 @@ void main() {
   // latency from that call to the display (0: not measured).
   // hdr_mode: Auto HDR's (quad_hdr_fs's r[2].w), -1 the last frame's.
   void Show(__unsafe_unretained id<MTLTexture> front, int bw, int bh, double t_present = 0,
-            bool scene = false, int hdr_mode = -1) {
+            bool scene = false, int hdr_mode = -1, uint64_t serial = 0) {
     if (hdr_mode >= 0) hdr_mode_ = hdr_mode;
     // (The frame log has an "s" line for every image handed here, shown or
     // not: a frame that got no drawable is written as dropped, 0, so that a
@@ -8989,13 +9321,13 @@ void main() {
     // is hidden or covered for a while.)
     if (SDL_GetWindowFlags(window_) &
         (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED)) {
-      FrameLogLine("s 0");
+      DisplayResult(serial, t_present, 0, "hidden");
       return;
     }
     int pw = 0, ph = 0;
     SDL_GetWindowSizeInPixels(window_, &pw, &ph);
     if (pw <= 0 || ph <= 0) {
-      FrameLogLine("s 0");
+      DisplayResult(serial, t_present, 0, "size");
       return;
     }
     if (layer_.drawableSize.width != pw || layer_.drawableSize.height != ph)
@@ -9015,7 +9347,7 @@ void main() {
     }
     if (wait_t0) show_wait_ns_.fetch_add(NowNs() - wait_t0, std::memory_order_relaxed);
     if (!drawable) {
-      FrameLogLine("s 0");
+      DisplayResult(serial, t_present, 0, "unavailable");
       return;
     }
     MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -9062,7 +9394,7 @@ void main() {
     [drawable addPresentedHandler:^(id<MTLDrawable> shown_drawable) {
       if (slot) dispatch_semaphore_signal(slot);  // RECOMP_PACE_PRESENT
       const double t = shown_drawable.presentedTime;
-      FrameLogLine("s %.4f", t);  // (the frame log's; 0: dropped)
+      DisplayResult(serial, t_present, t, t > 0 ? "shown" : "dropped");
       if (t <= 0) return;  // dropped
       std::lock_guard<std::mutex> l(*mu);
       shown->push_back(t);
@@ -9749,7 +10081,7 @@ void main() {
   double vp_cur_[16] = {}, vp_prev_[16] = {};  // the camera, world to clip (row vectors)
   CameraVote cam_vote_;                   // this frame's camera, from the scene's draws
   bool camera_rejected_said_ = false;     // (said once: draws whose product was no camera)
-  bool have_vp_ = false, have_prev_ = false;
+  bool have_vp_ = false, have_prev_ = false, temporal_resolved_ = false;
   __unsafe_unretained id<MTLTexture> scene_depth_ = nil;  // the jittered scene's depth buffer
   bool jitter_other_said_ = false, jitter_other_said_light_ = false;  // (RtJitterFor: said once)
   id<MTLFXTemporalScaler> scaler_ = nil;
@@ -9758,7 +10090,34 @@ void main() {
   bool spatial_failed_ = false;
   bool scaler_failed_ = false, fx_reset_ = true;
   id<MTLTexture> motion_tex_ = nil, fx_depth_ = nil, fx_out_ = nil;
-  id<MTLRenderPipelineState> motion_pipe_ = nil;
+  std::unique_ptr<TemporalMotion> objects_;
+  std::vector<TemporalMotion::Draw> motion_commands_[kSlots];
+  TemporalSampling sampling_;
+  bool temporal_inputs_ = false, motion_enabled_ = false;
+  int motion_world_ = -1;
+  uint32_t motion_sample_ = 0;
+  // Diagnostic scene shots only. Never publish a stale copy on fallback.
+  enum class ShotPhase { Off, Warm, Middle, Last };
+  ShotPhase shot_phase_ = ShotPhase::Off;
+  id<MTLFXTemporalScaler> shot_scaler_ = nil;
+  uint64_t shot_anchor_ = 0;
+  bool owner_shots_ = false;
+  std::vector<TemporalMotion::OwnerStats> shot_owners_;
+  bool scene_shots_ = false, scene_written_ = false, scene_presented_ = false;
+  id<MTLTexture> scene_shot_ = nil;
+  struct SceneHeader {
+    uint32_t version, width, height, reversed;
+    uint64_t serial;
+    float jitter_x, jitter_y, near_plane, far_plane;
+    float world_to_clip[16];
+  } scene_header_{};
+  static_assert(sizeof(SceneHeader) == 104);
+  bool motion_written_ = false, motion_presented_ = false, motion_reset_ = false;
+  float motion_camera_[16] = {};
+  bool reactive_ = false, mask_reported_ = false;
+  __unsafe_unretained id<MTLTexture> lighting_seen_ = nil;
+  id<MTLTexture> reference_ = nil, reactive_tex_ = nil;
+  id<MTLRenderPipelineState> motion_pipe_ = nil, masked_pipe_ = nil;
   id<MTLComputePipelineState> taa_pipe_ = nil, rcas_pipe_ = nil;  // EnsureTaa; EnsureSharpen
   float sharpness_ = 0.5f;  // RECOMP_SHARPNESS
   OutputCurve output_curve_;  // RECOMP_OUTPUT_CURVE
@@ -10004,6 +10363,9 @@ void main() {
   // under mu_. Apart from PerfCounts, which holds the same times: that is
   // zeroed every report (2 s), so no frame's share can be taken from it.
   struct FrameLogCounts {
+    TemporalMotion::Stats motion;
+    uint64_t capture_ns = 0, match_ns = 0;
+    uint32_t pack_failed = 0, reference = 0;
     uint64_t draws = 0, passes = 0;
     uint64_t begun_ns = 0;       // NowNs() when its first BeginFrame had its slot; 0: none yet
     uint64_t slot_wait_ns = 0;   // its BeginFrames' waits for a slot

@@ -16,6 +16,7 @@
 
 #include "runtime/gfx/camera_vote.h"
 #include "runtime/gfx/matrix4.h"
+#include "runtime/gfx/temporal_camera.h"
 
 namespace {
 
@@ -85,6 +86,23 @@ void FirstDraw(const Draw& d, double out[16]) {
 }  // namespace
 
 int main() {
+  {
+    using recomp::gfx::TemporalCamera;
+    double current[16], other[16] = {};
+    World(0, 7, 0, 0, current);
+    const TemporalCamera first(current, nullptr);
+    Check(first.valid && !first.reproject, "first frame seeds history");
+    const TemporalCamera singular(other, current);
+    Check(!singular.valid && !singular.reproject, "a singular camera breaks history");
+    World(0, 5, 0, 0, other);
+    const TemporalCamera pair(current, other);
+    Check(pair.valid && pair.reproject && pair.transform[12] == -2, "current to previous");
+    other[0] = NAN;
+    Check(!TemporalCamera(other, current).valid && !TemporalCamera(current, other).reproject,
+          "reject nonfinite cameras on either side");
+    other[0] = 1e100;
+    Check(!TemporalCamera(current, other).reproject, "reject a transform overflowing float");
+  }
   for (const double base : {0.0, 4000.0}) {
     const double eye[3] = {base + 10, 2, base - 5};
     double vp[16];
