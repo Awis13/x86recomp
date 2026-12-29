@@ -24,6 +24,13 @@ add_executable(depth_clear_test depth_clear_test.cpp)
 target_include_directories(depth_clear_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
 add_test(NAME depth_clear COMMAND depth_clear_test)
 
+# pass_actions_test: which draws are proven to write every pixel of their
+# target (gfx/pass_actions.h, hlsl::PositionCode); portable.
+add_executable(pass_actions_test pass_actions_test.cpp)
+target_include_directories(pass_actions_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(pass_actions_test PRIVATE recomp_hlsl)
+add_test(NAME pass_actions COMMAND pass_actions_test)
+
 # xlive_net_test: system link's parts without sockets (hle/xlive_net.h);
 # portable.
 add_executable(xlive_net_test xlive_net_test.cpp)
@@ -637,6 +644,21 @@ if(APPLE AND NOT RECOMP_IOS)
   add_test(NAME metal_target_device COMMAND metal_target_device_test)
   set_tests_properties(metal_target_device PROPERTIES SKIP_RETURN_CODE 77
     ENVIRONMENT "CFFIXED_USER_HOME=${CMAKE_CURRENT_BINARY_DIR}/metal_target_device_home")
+endif()
+
+# metal_pass_actions_test: passes that do not load a colour target their
+# first draw covers, or store a depth buffer the next pass clears
+# (gfx/pass_actions.h), through the Metal device itself: the same pixels
+# with the switches on and off (skipped without a Metal device or a
+# window). Its caches: as metal_target_device_test's; macOS.
+if(APPLE AND NOT RECOMP_IOS)
+  add_executable(metal_pass_actions_test metal_pass_actions_test.cpp)
+  target_compile_features(metal_pass_actions_test PRIVATE cxx_std_20)
+  target_include_directories(metal_pass_actions_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+  target_link_libraries(metal_pass_actions_test PRIVATE recomp_gfx recomp_hlsl SDL3::SDL3)
+  add_test(NAME metal_pass_actions COMMAND metal_pass_actions_test)
+  set_tests_properties(metal_pass_actions PROPERTIES SKIP_RETURN_CODE 77
+    ENVIRONMENT "CFFIXED_USER_HOME=${CMAKE_CURRENT_BINARY_DIR}/metal_pass_actions_home")
 endif()
 
 # metal_prewarm_test: PrewarmCaches (gfx/prewarm.h) on a cache folder of

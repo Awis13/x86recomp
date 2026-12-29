@@ -40,8 +40,10 @@
 // and varyings at fixed locations per semantic (VaryingLocation), so any
 // vertex shader pairs with any pixel shader without linking.
 
+#include <array>
 #include <bitset>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -168,6 +170,32 @@ struct MovedLane {
   uint8_t input_lane = 0;
 };
 
+// Vertex shaders from bytecode: the instructions the POSITION output is
+// made of, for a backend that needs a vertex's position on the CPU
+// (gfx/pass_actions.h). Straight-line mov, add, sub, mul, mad, dp3 and dp4
+// on temporaries, inputs and float registers read by number; a shader whose
+// position needs anything else has none.
+struct PositionCode {
+  enum Kind : uint8_t { kTemp, kInput, kConst, kLiteral };  // kInput: a slot of Program::inputs
+  enum OpCode : uint8_t { kMov, kAdd, kSub, kMul, kMad, kDp3, kDp4 };
+  static constexpr uint8_t kPositionDst = 0xFF;
+  static constexpr size_t kMaxOps = 64;
+  struct Src {
+    Kind kind = kTemp;
+    bool negate = false;
+    uint8_t swizzle = 0xE4;  // 2 bits per component
+    uint8_t num = 0;
+  };
+  struct Op {
+    OpCode op = kMov;
+    uint8_t mask = 0xF;
+    uint8_t dst = 0;  // a temporary, or kPositionDst
+    Src src[3];
+  };
+  std::vector<Op> ops;
+  std::vector<std::array<float, 4>> literals;  // the registers the shader defines
+};
+
 struct Program {
   Stage stage = Stage::Vertex;
   uint32_t major = 0, minor = 0;  // shader model
@@ -188,6 +216,9 @@ struct Program {
   // -1: not known to be so, and position_note says why.
   int position_matrix = -1;
   std::string position_note;
+  // Vertex shaders from bytecode: how the position is computed; null if not
+  // by such instructions alone. Not serialized.
+  std::shared_ptr<const PositionCode> position_code;
   // Bytecode: the float registers c0-c255 read by number (not through a0
   // or aL, not ones the shader defines).
   std::bitset<256> float_reads;

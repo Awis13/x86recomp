@@ -114,7 +114,10 @@ class Translator {
     out_->minor = minor_;
     Decode();
     Declare();
-    if (!pixel_) out_->position_matrix = PositionMatrix(&out_->position_note);
+    if (!pixel_) {
+      out_->position_matrix = PositionMatrix(&out_->position_note);
+      out_->position_code = PositionCodeOf();
+    }
     if (coverage_ && ins_.size() <= kCoverageInstructions) {
       if (pixel_) out_->pixel_alpha = PixelAlphaOf();
       else out_->moved_lanes = MovedLanes();
@@ -363,6 +366,96 @@ class Translator {
         return -1;
       }
     return int(b);
+  }
+
+  // Program::position_code: from the last instruction back, those that write
+  // a lane the position still needs; null if one of them is not followed.
+  std::shared_ptr<const PositionCode> PositionCodeOf() const {
+    size_t end = ins_.size();
+    for (size_t i = 0; i < ins_.size(); i++) {
+      if (ins_[i].op == RET) {
+        end = i;  // the end of main (subroutines follow, not called: below)
+        break;
+      }
+      if (!HasDst(ins_[i].op) && ins_[i].op != NOP) return nullptr;  // flow control
+    }
+    auto code = std::make_shared<PositionCode>();
+    std::map<uint32_t, uint32_t> need;  // of each temporary, the lanes read later
+    uint32_t need_pos = 0xF;
+    std::map<uint32_t, uint8_t> literal;
+    auto is_pos = [&](const Param& p) {
+      if (major_ < 3) return p.type == RASTOUT && p.num == 0;
+      auto it = vs3_outputs_.find(p.num);
+      return p.type == OUTPUT && it != vs3_outputs_.end() && it->second.usage == kPosition && it->second.index == 0;
+    };
+    for (size_t i = end; i-- > 0;) {
+      const Ins& in = ins_[i];
+      if (!in.has_dst || in.op == DCL || in.op == DEF || in.op == DEFI || in.op == DEFB) continue;
+      const bool pos = is_pos(in.dst);
+      if (in.dst.rel) return nullptr;
+      if (!pos && in.dst.type != TEMP) continue;  // another output, a0
+      uint32_t& lanes = pos ? need_pos : need[in.dst.num];
+      // (A matrix product's or sincos's lanes are not all in its mask's
+      // terms: any write to a register needed ends the search, below.)
+      if (!lanes || (!(lanes & in.dst.mask) && in.op <= DP4)) continue;
+      PositionCode::Op o;
+      size_t sources = 2;
+      switch (in.op) {
+        case MOV: o.op = PositionCode::kMov; sources = 1; break;
+        case ADD: o.op = PositionCode::kAdd; break;
+        case SUB: o.op = PositionCode::kSub; break;
+        case MUL: o.op = PositionCode::kMul; break;
+        case MAD: o.op = PositionCode::kMad; sources = 3; break;
+        case DP3: o.op = PositionCode::kDp3; break;
+        case DP4: o.op = PositionCode::kDp4; break;
+        default: return nullptr;
+      }
+      if (in.predicated || (in.dst.mod & 1) || in.dst.shift || in.src.size() != sources || in.dst.num >= 0xFF ||
+          code->ops.size() >= PositionCode::kMaxOps)
+        return nullptr;
+      o.mask = uint8_t(in.dst.mask);
+      o.dst = pos ? PositionCode::kPositionDst : uint8_t(in.dst.num);
+      lanes &= ~in.dst.mask;
+      for (size_t k = 0; k < sources; k++) {
+        const Param& p = in.src[k];
+        PositionCode::Src& s = o.src[k];
+        if (p.rel || p.mod > 1 || p.num > 0xFF) return nullptr;
+        s.negate = p.mod == 1;
+        s.swizzle = uint8_t(p.swz);
+        s.num = uint8_t(p.num);
+        if (p.type == TEMP) {
+          s.kind = PositionCode::kTemp;
+          const uint32_t read = o.op == PositionCode::kDp3 ? 7u : o.op == PositionCode::kDp4 ? 0xFu : in.dst.mask;
+          for (uint32_t l = 0; l < 4; l++)
+            if (read & (1u << l)) need[p.num] |= 1u << ((p.swz >> (l * 2)) & 3);
+        } else if (p.type == INPUT) {
+          auto it = vs_inputs_.find(p.num);
+          if (it == vs_inputs_.end()) return nullptr;
+          s.kind = PositionCode::kInput;
+          s.num = uint8_t(std::distance(vs_inputs_.begin(), it));
+        } else if (p.type == CONST) {
+          auto def = defs_.find(p.num);
+          s.kind = def == defs_.end() ? PositionCode::kConst : PositionCode::kLiteral;
+          if (def != defs_.end()) {
+            auto [it, fresh] = literal.try_emplace(p.num, uint8_t(code->literals.size()));
+            if (fresh) {
+              std::array<float, 4> v;
+              std::memcpy(v.data(), def->second.data(), sizeof v);
+              code->literals.push_back(v);
+            }
+            s.num = it->second;
+          }
+        } else {
+          return nullptr;
+        }
+      }
+      code->ops.push_back(o);
+    }
+    if (need_pos) return nullptr;
+    for (const auto& [reg, lanes] : need)
+      if (lanes) return nullptr;  // read before it is written
+    std::reverse(code->ops.begin(), code->ops.end());
+    return code;
   }
 
   // ---- the pixel's alpha (Program::pixel_alpha)
