@@ -1,11 +1,13 @@
 // Render passes that load or store less (gfx/pass_actions.h) through the
 // Metal device itself, with a hidden window: the same frames drawn with
-// RECOMP_SKIP_COVERED_LOAD and RECOMP_SKIP_CLEARED_STORE off, each on, and
-// both on must read back the same pixels, and each scene says how many
-// loads and stores are to be left out. The scenes: shadow cascades into an
+// RECOMP_SKIP_COVERED_LOAD, RECOMP_SKIP_CLEARED_STORE and
+// RECOMP_AVERAGE_IN_TILE on in every combination must read back the same
+// pixels as with all off, and each scene says how many loads and stores are
+// to be left out and how many averages made in the tile. The scenes: shadow cascades into an
 // atlas, first draws that do not cover their target, depth and stencil
 // read by a later pass, kept over a recorded batch's and a frame's end,
-// cleared in part; then random passes over a few targets.
+// cleared in part, cascades averaged for sure and nearly; then random passes
+// over a few targets.
 //
 //   metal_pass_actions_test   (skipped, exit 77, without a Metal device or
 //                              a window)
@@ -34,7 +36,7 @@ int g_failed = 0;
 
 // ---- hand-assembled shaders (as tests/metal_depth_test.mm)
 enum Reg : uint32_t { R = 0, V = 1, C = 2, O = 6, OC = 8, S = 10 };
-enum Op : uint32_t { MOV = 1, MAD = 4, KILL = 65, TEX = 66 };
+enum Op : uint32_t { MOV = 1, ADD = 2, MAD = 4, MUL = 5, DP4 = 9, FRC = 19, KILL = 65, TEX = 66, DEF = 81 };
 uint32_t TypeBits(uint32_t t) { return ((t & 7) << 28) | ((t & 0x18) << 8); }
 uint32_t Dst(uint32_t t, uint32_t n, uint32_t mask = 0xF) { return 0x80000000u | n | TypeBits(t) | mask << 16; }
 uint32_t Src(uint32_t t, uint32_t n, uint32_t swz = 0xE4) { return 0x80000000u | n | TypeBits(t) | swz << 16; }
@@ -61,6 +63,9 @@ struct Asm {
 
 struct Counts {
   double loads = 0, depth = 0, stencil = 0;
+  // Averages made in the tile; the colour stores left out with them, and
+  // how many of those need no RECOMP_SKIP_COVERED_LOAD (before a clear).
+  double averages = 0, colors = 0, cleared_colors = 0;
 };
 
 // A draw's render states.
@@ -72,7 +77,10 @@ struct State {
 // The drawing side: a device, its shaders, and the pixels read back.
 struct Rig {
   std::unique_ptr<Device> d;
-  ShaderId vs = 0, flat = 0, two = 0, copy = 0, kill = 0;
+  ShaderId vs = 0, flat = 0, two = 0, copy = 0, kill = 0, noise = 0, average = 0, bits = 0;
+  float uv_off = 0;      // added to a quad's texture coordinates
+  uint32_t filter = 1;  // D3DTEXF_POINT
+  bool tiles = false;   // the device makes averages in the tile (not on every GPU)
   std::vector<std::vector<uint32_t>> images;
 
   explicit Rig(SDL_Window* win) : d(CreateMetalDevice(win)) {
@@ -90,6 +98,23 @@ struct Rig {
     // Cut out where u is below 1/2.
     kill = Asm(true).Dcl(5, Dst(V, 0)).I(MAD, {Dst(R, 0), Src(V, 0, 0), Src(C, 1), Src(C, 2)})
                .I(KILL, {Dst(R, 0)}).I(MOV, {Dst(OC, 0), Src(C, 0)}).Make(*d);
+    // Something else in every texel, in [0, c2.y).
+    noise = Asm(true).Dcl(5, Dst(V, 0)).I(MUL, {Dst(R, 0), Src(V, 0), Src(C, 1)}).I(FRC, {Dst(R, 0), Src(R, 0)})
+                .I(MAD, {Dst(R, 0, 1), Src(R, 0), Src(C, 2, 0), Src(R, 0, 0x55)}).I(FRC, {Dst(R, 0, 1), Src(R, 0)})
+                .I(MUL, {Dst(OC, 0), Src(R, 0, 0), Src(C, 2, 0x55)}).Make(*d);
+    // The average of the four texels at half of c0 to each side.
+    Asm a(true);
+    a.Dcl(5, Dst(V, 0)).I(31, {0x80000000u | 2u << 27, Dst(S, 0)});
+    a.I(DEF, {Dst(C, 10), 0x3F000000u, 0xBF000000u, 0x3F800000u, 0x3E800000u});  // 0.5, -0.5, 1, 0.25
+    const uint32_t at[4] = {0x54, 0x55, 0x50, 0x51};  // c10's xy, yy, xx, yx
+    for (uint32_t i = 0; i < 4; i++)
+      a.I(MAD, {Dst(R, 1, 3), Src(C, 0), Src(C, 10, at[i]), Src(V, 0)}).I(TEX, {Dst(R, 1), Src(R, 1), Src(S, 0)})
+          .I(MOV, {Dst(R, 2, 1u << i), Src(R, 1, 0)});
+    average = a.I(DP4, {Dst(R, 0), Src(R, 2), Src(C, 10, 0xAA)}).I(MUL, {Dst(OC, 0), Src(R, 0), Src(C, 10, 0xFF)}).Make(*d);
+    // Eight bits of the texel, those c1 brings after the point.
+    bits = Asm(true).Dcl(5, Dst(V, 0)).I(31, {0x80000000u | 2u << 27, Dst(S, 0)})
+               .I(TEX, {Dst(R, 0), Src(V, 0), Src(S, 0)}).I(MUL, {Dst(R, 0), Src(R, 0), Src(C, 1)})
+               .I(FRC, {Dst(OC, 0), Src(R, 0)}).Make(*d);
   }
 
   void Bind(TextureId t, DepthId z, uint32_t w, uint32_t h) {
@@ -105,12 +130,13 @@ struct Rig {
   void Quad(float x0, float y0, float x1, float y1, float z, std::initializer_list<float> c, State s = {},
             ShaderId ps = 0, TextureId tex = 0, std::initializer_list<float> scale = {1, 1, 1, 1},
             std::initializer_list<float> bias = {0, 0, 0, 0}) {
-    const float v[4][5] = {{x0, y0, z, 0, 0}, {x1, y0, z, 1, 0}, {x0, y1, z, 0, 1}, {x1, y1, z, 1, 1}};
+    const float o = uv_off, e = 1 + uv_off;
+    const float v[4][5] = {{x0, y0, z, o, o}, {x1, y0, z, e, o}, {x0, y1, z, o, e}, {x1, y1, z, e, e}};
     static float vc[256][4], pc[224][4];
     static int32_t ints[16][4];
     static uint32_t bools[16];
     static uint32_t samplers[20][14];
-    for (auto& r : samplers) r[1] = r[2] = r[3] = 3, r[5] = r[6] = 1;  // clamp, point
+    for (auto& r : samplers) r[1] = r[2] = r[3] = 3, r[5] = r[6] = filter;  // clamp
     std::copy(c.begin(), c.end(), pc[0]);
     std::copy(scale.begin(), scale.end(), pc[1]);
     std::copy(bias.begin(), bias.end(), pc[2]);
@@ -145,6 +171,38 @@ struct Rig {
     Quad(-1, 1, 1, -1, z, c, s, ps, tex);
   }
 
+  // Map `map` (n x n) filled at -100 over a cleared depth, and something else
+  // in every texel of two rectangles of it.
+  void Fill(TextureId map, DepthId z, uint32_t n, float o) {
+    const State st{.ztest = z ? 1u : 0u, .zwrite = z ? 1u : 0u};
+    Bind(map, z, n, n);
+    if (z) Clear(6);
+    Full(0, {-100, 0, 0, 0});
+    Noise(-0.9f + o, 0.9f, 0.6f + o, -0.7f, 0.5f, o, st);
+    Noise(-0.3f, 0.5f + o, 0.95f, -0.95f, 0.3f, o + 1, st);
+  }
+  void Noise(float x0, float y0, float x1, float y1, float z, float seed, State st = {}) {
+    Quad(x0, y0, x1, y1, z, {}, st, noise, 0, {977.13f + seed, 613.77f - seed, 0, 0}, {91.7f, 1.5f, 0, 0});
+  }
+  // `map` averaged into a square of half its size at pixel x, y of the bound
+  // w x h target; `texel` 0.5: from the texels' corners, 1: their centres.
+  void Average(TextureId map, uint32_t n, uint32_t x, uint32_t y, uint32_t w, uint32_t h, float texel = 0.5f, State s = {},
+               float step = 1) {
+    const float s0 = 2.0f / float(w), s1 = 2.0f / float(h), at = float(x) * s0 - 1, top = 1 - float(y) * s1;
+    uv_off = texel / float(n);
+    Quad(at, top, at + float(n / 2) * s0, top - float(n / 2) * s1, 0, {step / float(n), step / float(n), 0, 0}, s, average, map);
+    uv_off = 0;
+  }
+  // Every bit of the floats in `t` (w x h), as pictures of eight each.
+  void Bits(TextureId t, TextureId view, int w, int h) {
+    for (const float scale : {1.0f, 256.0f, 65536.0f}) {
+      Bind(view, 0, uint32_t(w), uint32_t(h));
+      Clear(1, 0);
+      Quad(-1, 1, 1, -1, 0, {}, {}, bits, t, {scale, scale, scale, scale});
+      Read(view, w, h);
+    }
+  }
+
   // Colour target `t`'s pixels, kept to compare (ends the frame).
   void Read(TextureId t, int w, int h) {
     images.emplace_back(size_t(w) * size_t(h));
@@ -158,6 +216,11 @@ struct Rig {
     d->Present();
     const std::string s = d->TakePerfStats();
     Counts c;
+    if (const size_t in = s.find(" averaged in the tile, "); in != std::string::npos) {
+      c.averages = std::atof(s.c_str() + s.rfind("; ", in) + 2);
+      c.colors = std::atof(s.c_str() + in + 23);
+      tiles = true;
+    }
     const size_t at = s.find(" of those covered for sure");
     if (at != std::string::npos) {
       const size_t from = s.rfind("; ", at);
@@ -211,6 +274,131 @@ std::vector<Scene> Scenes() {
                    }
                    r.Read(atlas, kN * 2, kN / 2);
                  }
+               }});
+  // The same with the average a game makes of them, every texel something
+  // else: from the texels' corners and from their centres, each map filled
+  // by a draw or by a clear. The last of a frame is stored, as is one that
+  // has been read since; and what is not quite such an average.
+  v.push_back({"cascades averaged", {12, 9, 9, 12, 9, 0}, [](Rig& r) {
+                 const TextureId map = r.d->CreateTexture(kN, kN, 1, Format::R32F, true);
+                 const TextureId atlas = r.d->CreateTexture(kN * 2, kN / 2, 1, Format::R16F, true);
+                 const TextureId view = r.d->CreateTexture(kN * 2, kN / 2, 1, Format::A8R8G8B8, true);
+                 const DepthId depth = r.d->CreateDepth(kN, kN, Format::D24S8);
+                 for (int f = 0; f < 3; f++) {
+                   for (uint32_t c = 0; c < 4; c++) {
+                     r.Fill(map, depth, U, float(c) * 0.03f + float(f) * 0.01f);
+                     r.Bind(atlas, 0, U * 2, U / 2);
+                     r.Average(map, U, c * U / 2, 0, U * 2, U / 2, c & 1 ? 0.5f : 1.0f);
+                   }
+                   r.Bits(atlas, view, kN * 2, kN / 2);
+                 }
+               }});
+  v.push_back({"cleared maps averaged", {0, 0, 0, 4, 3, 3}, [](Rig& r) {
+                 const TextureId map = r.d->CreateTexture(kN, kN, 1, Format::R32F, true);
+                 const TextureId atlas = r.d->CreateTexture(kN, kN, 1, Format::R16F, true);
+                 const TextureId view = r.d->CreateTexture(kN, kN, 1, Format::A8R8G8B8, true);
+                 for (uint32_t c = 0; c < 4; c++) {
+                   r.Bind(map, 0, U, U);
+                   r.Clear(1, 0xFF000000 + c * 0x400000);
+                   r.Noise(-0.8f, 0.9f, 0.5f, -0.6f, 0, float(c));
+                   r.Bind(atlas, 0, U, U);
+                   r.Average(map, U, (c & 1) * U / 2, (c >> 1) * U / 2, U, U);
+                 }
+                 r.Bits(atlas, view, kN, kN);
+               }});
+  v.push_back({"averaged maps read later", {5, 0, 0, 6, 0, 0}, [](Rig& r) {
+                 const TextureId map = r.d->CreateTexture(kN, kN, 1, Format::R32F, true);
+                 const TextureId other = r.d->CreateTexture(kN, kN, 1, Format::R32F, true);
+                 const TextureId atlas = r.d->CreateTexture(kN, kN, 1, Format::R16F, true);
+                 const TextureId second = r.d->CreateTexture(kN, kN, 1, Format::R16F, true);
+                 const TextureId view = r.d->CreateTexture(kN, kN, 1, Format::A8R8G8B8, true);
+                 r.Bind(second, 0, U, U);
+                 r.Clear(1, 0);
+                 auto average = [&](TextureId from, TextureId to, uint32_t c) {
+                   r.Bind(to, 0, U, U);
+                   r.Average(from, U, (c & 1) * U / 2, (c >> 1) * U / 2, U, U);
+                 };
+                 r.Fill(map, 0, U, 0.01f);
+                 average(map, atlas, 0);
+                 average(map, second, 3);  // (by a draw: the map read)
+                 r.Fill(map, 0, U, 0.02f);
+                 average(map, atlas, 1);
+                 r.Bind(view, 0, U, U);
+                 r.Clear(1, 0);
+                 r.Quad(-1, 1, 0, 0, 0, {}, {}, r.bits, map);
+                 r.Fill(map, 0, U, 0.03f);
+                 average(map, atlas, 2);
+                 r.d->StretchRect({map, 0}, {0, 0, kN, kN}, {other, 0}, {0, 0, kN, kN}, false);
+                 r.Fill(map, 0, U, 0.04f);
+                 average(map, atlas, 3);
+                 r.Bind(map, 0, U, U);  // (what is there loaded, and more drawn)
+                 r.Noise(-0.1f, 0.2f, 0.3f, -0.4f, 0, 5);
+                 average(map, second, 0);
+                 r.Bits(map, view, kN, kN);
+                 r.Fill(map, 0, U, 0.05f);
+                 average(map, second, 1);
+                 for (TextureId t : {atlas, second, other, map}) r.Bits(t, view, kN, kN);
+               }});
+  v.push_back({"nearly averages", {13, 0, 0, 0, 0, 0}, [](Rig& r) {
+                 const TextureId map = r.d->CreateTexture(kN, kN, 1, Format::R32F, true);
+                 const TextureId odd = r.d->CreateTexture(384, 384, 1, Format::R32F, true);
+                 const TextureId atlas = r.d->CreateTexture(kN, kN, 1, Format::R16F, true);
+                 const TextureId color = r.d->CreateTexture(kN, kN, 1, Format::A8R8G8B8, true);
+                 const TextureId view = r.d->CreateTexture(kN, kN, 1, Format::A8R8G8B8, true);
+                 const DepthId depth = r.d->CreateDepth(kN, kN, Format::D24S8);
+                 float seed = 0;
+                 auto over = [&](TextureId to, const std::function<void()>& draw) {
+                   r.Bind(to, 0, U, U);
+                   r.Clear(1, 0xFF808080);
+                   r.Quad(-0.5f, 0.5f, 0.5f, -0.5f, 0, {0.25f, 0, 0, 1});
+                   r.Fill(map, 0, U, seed += 0.01f);
+                   r.Bind(to, 0, U, U);
+                   draw();
+                   r.Bits(to, view, kN, kN);
+                 };
+                 const uint32_t q = U / 2;
+                 over(atlas, [&] { r.Average(map, U, q, 0, U, U, 0); });              // a texel off
+                 over(atlas, [&] { r.Average(map, U, q, 0, U, U, 0.5f, {}, 0); });    // one texel, four times
+                 over(atlas, [&] { r.Average(map, U, q, 0, U, U, 0.5f, {}, 3); });    // further apart
+                 over(atlas, [&] { r.Average(map, U, q, 0, U, U, 0.5f, St{.blend = 1}); });
+                 over(atlas, [&] { r.Average(map, U, q, 0, U, U, 0.5f, St{.cull = 2}); });
+                 over(atlas, [&] {
+                   r.d->SetScissor({300, 10, 400, 100});
+                   r.Average(map, U, q, 0, U, U, 0.5f, St{.scissor = 1});
+                 });
+                 over(atlas, [&] {
+                   r.filter = 2;
+                   r.Average(map, U, q, 0, U, U);
+                   r.filter = 1;
+                 });
+                 over(atlas, [&] {  // (its clear still to come)
+                   r.Clear(1, 0xFF404040);
+                   r.Average(map, U, q, 0, U, U);
+                 });
+                 over(atlas, [&] {  // (after another draw of the same pass)
+                   r.Quad(-1, 1, 0, -1, 0, {0.75f, 0, 0, 1});
+                   r.Average(map, U, q, 0, U, U);
+                 });
+                 over(atlas, [&] {  // (with a depth buffer)
+                   r.Bind(atlas, depth, U, U);
+                   r.Clear(6);
+                   r.Average(map, U, q, 0, U, U);
+                 });
+                 over(atlas, [&] {  // (half its size there, a quarter of the target's)
+                   r.d->SetViewport({0, 0, U / 2, U / 2, 0.0f, 1.0f});
+                   r.Average(map, U, q, 0, U, U);
+                 });
+                 over(color, [&] { r.Average(map, U, q, 0, U, U); });
+                 r.Fill(odd, 0, 384, 0.5f);
+                 r.Bind(atlas, 0, U, U);
+                 r.Average(odd, 384, 64, 64, U, U, 1);
+                 r.Bits(atlas, view, kN, kN);
+                 r.Fill(map, 0, U, 0.6f);  // (something else in between)
+                 r.Bind(color, 0, U, U);
+                 r.Clear(1, 0);
+                 r.Bind(atlas, 0, U, U);
+                 r.Average(map, U, 0, q, U, U);
+                 r.Bits(atlas, view, kN, kN);
                }});
   // First draws that leave some pixels: what was there stays.
   v.push_back({"first draws that do not cover", {0, 0, 0}, [](Rig& r) {
@@ -479,6 +667,63 @@ void Random(Rig& r, uint32_t seed) {
   r.Read(seen, kN, kN);
 }
 
+// Random passes over two maps, averages of them into a target of halves and
+// draws, copies and loads of either in between.
+void RandomAverages(Rig& r, uint32_t seed) {
+  std::mt19937 g(seed);
+  auto below = [&](uint32_t n) { return uint32_t(g() % n); };
+  const uint32_t size[2] = {128, 256};
+  TextureId map[2][2];
+  for (int i = 0; i < 2; i++)
+    for (TextureId& m : map[i]) m = r.d->CreateTexture(int(size[i]), int(size[i]), 1, Format::R32F, true);
+  const TextureId atlas = r.d->CreateTexture(kN, kN, 1, Format::R16F, true);
+  const TextureId view = r.d->CreateTexture(kN, kN, 1, Format::A8R8G8B8, true);
+  const DepthId depth = r.d->CreateDepth(256, 256, Format::D24S8);
+  for (auto& pair : map)
+    for (TextureId m : pair) {
+      r.Bind(m, 0, 128, 128);
+      r.Clear(1, 0xFF000000 | g());
+    }
+  for (TextureId t : {atlas, view}) {
+    r.Bind(t, 0, U, U);
+    r.Clear(1, 0);
+  }
+  for (int pass = 0; pass < 200; pass++) {
+    const uint32_t i = below(2), n = size[i];
+    const TextureId m = map[i][below(4) == 0], other = map[i][1];
+    const float s = float(below(100)) / 100;
+    switch (below(5)) {
+      case 0: break;  // (what the last pass left)
+      case 1:
+        r.Bind(m, 0, n, n);
+        r.Clear(1, 0xFF000000 | g());
+        break;
+      default: r.Fill(m, below(2) ? depth : 0, n, s); break;
+    }
+    if (below(4) == 0) {
+      r.Bind(m, 0, n, n);
+      r.Noise(s - 1, 1, s, -s, 0, s + 2);
+    }
+    if (below(5)) {
+      const uint32_t step = below(4) ? n / 2 : 1, x = below((U - n / 2) / step + 1) * step, y = below((U - n / 2) / step + 1) * step;
+      r.Bind(atlas, 0, U, U);
+      r.Average(m, n, x, y, U, U, below(8) ? 0.5f + 0.5f * float(below(2)) : 0, State{.blend = below(8) == 0});
+    }
+    if (below(6) == 0) {
+      r.Bind(view, 0, U, U);
+      const float x = float(pass % 20) / 10 - 1, y = 1 - float(pass / 20) / 10;
+      r.Quad(x, y, x + 0.1f, y - 0.1f, 0, {}, {}, r.bits, m, {1, 1, 1, 1});
+    }
+    if (below(8) == 0 && m != other)
+      r.d->StretchRect({m, 0}, {0, 0, int(n), int(n)}, {other, 0}, {0, 0, int(n), int(n)}, false);
+    if (below(12) == 0) r.d->Present();
+  }
+  r.Read(view, kN, kN);
+  r.Bits(atlas, view, kN, kN);
+  for (int i = 0; i < 2; i++)
+    for (TextureId m : map[i]) r.Bits(m, view, kN, kN);
+}
+
 }  // namespace
 
 int main() {
@@ -494,11 +739,13 @@ int main() {
   }
   const std::vector<Scene> scenes = Scenes();
   constexpr uint32_t kSeeds = 6;
-  std::vector<std::vector<uint32_t>> want[16];
-  double random_loads = 0, random_depth = 0, random_stencil = 0;
-  for (int mode = 0; mode < 4; mode++) {  // bit 0: loads, 1: stores
+  std::vector<std::vector<uint32_t>> want[32];
+  Counts random;
+  bool tiles = false;  // (the GPU has tile functions, whose family is not asked here)
+  for (int mode = 0; mode < 8; mode++) {  // bit 0: loads, 1: stores, 2: averages
     setenv("RECOMP_SKIP_COVERED_LOAD", mode & 1 ? "1" : "0", 1);
     setenv("RECOMP_SKIP_CLEARED_STORE", mode & 2 ? "1" : "0", 1);
+    setenv("RECOMP_AVERAGE_IN_TILE", mode & 4 ? "1" : "0", 1);
     Rig r(win);
     if (!r.d) {
       std::printf("no Metal device: skipped\n");
@@ -523,31 +770,49 @@ int main() {
       scenes[i].draw(r);
       compare(i, scenes[i].name);
       const Counts got = r.Take();
-      const Counts w{mode & 1 ? scenes[i].want.loads : 0, mode & 2 ? scenes[i].want.depth : 0,
-                     mode & 2 ? scenes[i].want.stencil : 0};
-      if (got.loads != w.loads || got.depth != w.depth || got.stencil != w.stencil) {
-        std::printf("FAIL %s, mode %d: %.0f loads, %.0f depth and %.0f stencil stores left out, want %.0f, %.0f, %.0f\n",
-                    scenes[i].name, mode, got.loads, got.depth, got.stencil, w.loads, w.depth, w.stencil);
+      const Counts& all = scenes[i].want;
+      Counts w{mode & 1 ? all.loads : 0, mode & 2 ? all.depth : 0, mode & 2 ? all.stencil : 0};
+      if (r.tiles) {
+        w.averages = all.averages;
+        w.colors = mode & 1 ? all.colors : all.cleared_colors;
+      }
+      if (got.loads != w.loads || got.depth != w.depth || got.stencil != w.stencil || got.averages != w.averages ||
+          got.colors != w.colors) {
+        std::printf("FAIL %s, mode %d: %.0f loads, %.0f depth, %.0f stencil and %.0f colour stores left out, %.0f averages, "
+                    "want %.0f, %.0f, %.0f, %.0f, %.0f\n",
+                    scenes[i].name, mode, got.loads, got.depth, got.stencil, got.colors, got.averages, w.loads, w.depth,
+                    w.stencil, w.colors, w.averages);
         g_failed++;
       }
     }
     for (uint32_t s = 0; s < kSeeds; s++) {
       Random(r, 100 + s);
       compare(scenes.size() + s, "random passes");
-      if (mode == 3) {
-        const Counts got = r.Take();
-        random_loads += got.loads, random_depth += got.depth, random_stencil += got.stencil;
-      }
+      const Counts got = r.Take();
+      if (mode == 7) random.loads += got.loads, random.depth += got.depth, random.stencil += got.stencil;
     }
+    for (uint32_t s = 0; s < kSeeds; s++) {
+      RandomAverages(r, 200 + s);
+      compare(scenes.size() + kSeeds + s, "random averages");
+      const Counts got = r.Take();
+      if (mode == 7) random.averages += got.averages, random.colors += got.colors;
+    }
+    if (r.tiles != ((mode & 4) != 0)) {
+      if (mode & 4) std::printf("no tile functions on this GPU: no averages\n");
+      else std::printf("FAIL mode %d: averages in the tile without being asked for\n", mode), g_failed++;
+    }
+    tiles = tiles || r.tiles;
   }
-  if (!random_loads || !random_depth || !random_stencil) {
+  if (!random.loads || !random.depth || !random.stencil || (tiles && (!random.averages || !random.colors))) {
     std::printf("FAIL random passes: nothing left out\n");
     g_failed++;
   }
   SDL_DestroyWindow(win);
   SDL_Quit();
   if (g_failed) return 1;
-  std::printf("ok (random passes, a frame: %.2f loads, %.2f depth and %.2f stencil stores left out)\n",
-              random_loads / kSeeds, random_depth / kSeeds, random_stencil / kSeeds);
+  std::printf("ok (random passes, a frame: %.2f loads, %.2f depth and %.2f stencil stores left out; %.2f averages, %.2f "
+              "colour stores left out)\n",
+              random.loads / kSeeds, random.depth / kSeeds, random.stencil / kSeeds, random.averages / kSeeds,
+              random.colors / kSeeds);
   return 0;
 }

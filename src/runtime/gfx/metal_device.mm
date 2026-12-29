@@ -630,6 +630,7 @@ class MetalDevice final : public Device {
       // RECOMP_SKIP_CLEARED_DEPTH_COPY, RECOMP_DEPTH_ONLY_CLEAR (depth_clear.h).
       depth_clear_ = DepthClearOptionsFromEnv();
       pass_actions_ = PassActionOptionsFromEnv();
+      if (pass_actions_.average_in_tile) MakeTileAverage();
       if (output_curve_.kind == OutputCurve::kBt709)
         std::fprintf(stderr, "gfx: output curve: sRGB decoded, BT.709 encoded\n");
       else if (output_curve_.kind == OutputCurve::kPower)
@@ -966,6 +967,11 @@ class MetalDevice final : public Device {
                     double(c.depth_passes) / f, double(c.bare_passes) / f, loads, double(c.bare_splits) / f,
                     double(c.idle_passes) / f, double(c.color_candidates) / f);
       out += b;
+      if (tile_average_) {
+        std::snprintf(b, sizeof b, "; %.2f averaged in the tile, %.2f of what they read not stored",
+                      double(c.tile_averages) / f, double(c.color_drops) / f);
+        out += b;
+      }
       if (pass_actions_.skip_covered_load || pass_actions_.skip_cleared_store) {
         std::snprintf(b, sizeof b,
                       "; %.2f of those covered for sure, not loaded%s; stores left out before a clear: %.2f depth, "
@@ -1225,7 +1231,10 @@ class MetalDevice final : public Device {
     t.opaque = !rt && fmt == Format::X8R8G8B8;
     int rw = w, rh = h;
     t.scaled = rt && ScaledSize(w, h, &rw, &rh, &t.scene);
-    t.tex = NewTexture(MTLTextureType2D, TexFormat(fmt), rw, rh, levels, rt, t.opaque);
+    // (AverageInTile writes it from a tile function.)
+    const bool averaged = tile_average_ && rt && fmt == Format::R16F && levels == 1 && !t.scaled;
+    t.tex = NewTexture(MTLTextureType2D, TexFormat(fmt), rw, rh, levels, rt, t.opaque,
+                       averaged ? MTLTextureUsageShaderWrite : 0);
     if (perf_) pc_.textures++;
     if (!t.tex) {
       WarnF("gfx: CreateTexture %dx%d x%d fmt %u failed\n", w, h, levels, unsigned(fmt));
@@ -1427,6 +1436,7 @@ class MetalDevice final : public Device {
         if (t) t->used = serial_;
       end_why_ = PassWhy::Blit;
       Settle();
+      if (color_end_.tex == s) color_end_.read = true;
       EnsureFrame();
       const int sl = src.tex ? src.level : 0, dl = dst.tex ? dst.level : 0;
       const bool copy = a.right - a.left == b.right - b.left &&
@@ -2361,7 +2371,11 @@ class MetalDevice final : public Device {
       sh.float_regs = prog.float_regs;
       sh.position_matrix = prog.position_matrix;
       sh.position_note = prog.position_note;
-      if (pass_actions_.skip_covered_load) sh.position_code = prog.position_code;
+      if (pass_actions_.skip_covered_load || tile_average_) sh.position_code = prog.position_code;
+      if (tile_average_) {
+        sh.moved = prog.moved_lanes;
+        sh.average = prog.texel_average;
+      }
       sh.float_reads = prog.float_reads;
       sh.rel_const_base = prog.rel_const_base;
       for (size_t i = 0; i < prog.inputs.size(); i++) {
@@ -2993,6 +3007,11 @@ class MetalDevice final : public Device {
     // that needs it; a pass this draw opens is opened as the draw goes, and
     // remembered by the pixel shader the game named.
     if (enc_open_ && pass_bare_ && !bare) BareSplit();
+    if (color_end_.tex) {
+      if (!enc_open_ && AverageInTile(d, vs, ps, tri, count)) return;
+      if (Reads(ps, d.textures, 16, color_end_.tex) || Reads(vs, d.textures + 16, 4, color_end_.tex))
+        color_end_.read = true;
+    }
     const bool opens = !enc_open_;
     const bool cleared = (clear_flags_ & 1) != 0;
     bare_next_ = bare;
@@ -6454,11 +6473,12 @@ void main() {
     int position_matrix = -1;  // hlsl::Program's, vertex shaders
     std::string position_note;
     std::shared_ptr<const hlsl::PositionCode> position_code;  // kept for FirstDrawCovers
+    std::shared_ptr<const hlsl::TexelAverage> average;  // pixel shaders: kept for AverageInTile
     int pos_slot = -1;   // vertex shaders: the input slot of POSITION0 (-1: none)
     bool blend = false;  // vertex shaders: blend weights or indices among the inputs
     // Vertex shaders: the input slots of TEXCOORD0-7 and COLOR0 (-1: none);
-    // while ray tracing is on, the varying lanes moved from inputs
-    // (hlsl::Program::moved_lanes).
+    // while ray tracing or AverageInTile is on, the varying lanes moved
+    // from inputs (hlsl::Program::moved_lanes).
     std::array<int8_t, 8> tex_slot{-1, -1, -1, -1, -1, -1, -1, -1};
     int color0_slot = -1;
     std::vector<hlsl::MovedLane> moved;
@@ -7748,6 +7768,79 @@ void main() {
            int(viewport_.height) >= pass_.h;
   }
 
+  // RECOMP_AVERAGE_IN_TILE (pass_actions.h): the tile function, over tiles of
+  // kAverageTile pixels a side; `order`, each texel's place (x + 2 y), as the
+  // shader adds them.
+  static constexpr NSUInteger kAverageTile = 32;
+  void MakeTileAverage() {
+    if (![dev_ supportsFamily:MTLGPUFamilyApple4]) return;
+    static NSString* const src = @R"(
+#include <metal_stdlib>
+using namespace metal;
+struct Pixel { float r [[color(0)]]; };
+struct To { uint2 at; ushort4 order; };
+kernel void average(imageblock<Pixel, imageblock_layout_implicit> tile, texture2d<float, access::write> to [[texture(0)]],
+                    constant To& d [[buffer(0)]], ushort2 p [[thread_position_in_threadgroup]],
+                    uint2 group [[threadgroup_position_in_grid]], ushort2 size [[threads_per_threadgroup]]) {
+  float4 v;
+  for (ushort i = 0; i < 4; i++) v[i] = tile.read(p * 2 + ushort2(d.order[i] & 1, d.order[i] >> 1)).r;
+  to.write(float4(dot(v, float4(1.0)) * 0.25, 0, 0, 0), d.at + group * uint2(size) + uint2(p));
+}
+)";
+    NSError* err = nil;
+    id<MTLLibrary> lib = [dev_ newLibraryWithSource:src options:nil error:&err];
+    if (lib) {
+      MTLTileRenderPipelineDescriptor* td = [MTLTileRenderPipelineDescriptor new];
+      td.tileFunction = [lib newFunctionWithName:@"average"];
+      td.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
+      tile_average_ = [dev_ newRenderPipelineStateWithTileDescriptor:td options:0 reflection:nil error:&err];
+    }
+    if (!tile_average_) WarnF("gfx: no averages in the tile: %s\n", err.localizedDescription.UTF8String);
+  }
+
+  // Whether the pass about to open may have its colour's store left to
+  // PassEnd, and be averaged there: a target like a shadow map's, that
+  // nothing of the device's own reads.
+  bool ColorStoreCanWait() const {
+    if (!tile_average_ || sync_ || rt_ || pass_.targets != 1 || pass_.scaled || pass_.scene || pass_.level[0]) return false;
+    __unsafe_unretained id<MTLTexture> c = pass_.color[0];
+    return c.pixelFormat == MTLPixelFormatR32Float && c.width == c.height && c.width >= 2 * kAverageTile &&
+           !(c.width & (c.width - 1)) && c.mipmapLevelCount == 1 && c.sampleCount == 1;
+  }
+
+  // Whether the draw, which would open a pass, is one that averages the
+  // target of the pass just ended into its own (AveragesInto): then that
+  // pass's end does it.
+  bool AverageInTile(const ShaderDraw& d, const Shader& vs, const Shader& ps, bool tri, uint32_t count) {
+    const ColorEnd& c = color_end_;
+    // (Nothing recorded since that end, which is still in this batch.)
+    if (!ps.average || !vs.position_code || c.batch != rec_batch_ || rec_.ops.empty() || rec_.ops.back().at != c.at)
+      return false;
+    __unsafe_unretained id<MTLTexture> to = pass_.color[0];
+    if (pass_.targets != 1 || pass_.depth || pass_.scaled || pass_.scene || pass_.level[0] || clear_flags_ ||
+        to.pixelFormat != MTLPixelFormatR16Float || !(to.usage & MTLTextureUsageShaderWrite) ||
+        viewport_.width != uint32_t(pass_.w) || viewport_.height != uint32_t(pass_.h) ||
+        !ColorLoadCandidate(ps, tri, count, false))
+      return false;
+    const uint32_t s = ps.average->sampler;
+    Tex* const from = s < 16 ? FindTex(d.textures[s]) : nullptr;
+    if (!from || from->tex != c.tex || from->depth) return false;
+    // (MAGFILTER, MINFILTER and SRGBTEXTURE.)
+    if (d.sampler_states[s][5] != 1 || d.sampler_states[s][6] != 1 || d.sampler_states[s][11]) return false;
+    TileAverage a;
+    if (!AveragesInto(d, *vs.position_code, vs.moved, vs.inputs, *ps.average, uint32_t(c.tex.width), uint32_t(pass_.w),
+                      uint32_t(pass_.h), rs_[22], &a))
+      return false;
+    PassEnd* const end = reinterpret_cast<PassEnd*>(rec_.bytes.data() + c.at);
+    if (end->average) return false;  // (one each)
+    end->average = to;
+    end->average_at = a;
+    from->used = serial_;
+    if (Tex* t = FindTex(pass_.ids[0])) t->used = serial_;
+    if (perf_) pc_.tile_averages++;
+    return true;
+  }
+
   // Whether the shader, its samplers' textures from `bound` on, samples `t`.
   // (A texture may stay bound from an earlier draw to shaders without it.)
   bool Reads(const Shader& sh, const TextureId* bound, uint32_t most, __unsafe_unretained id<MTLTexture> t) const {
@@ -7842,8 +7935,25 @@ void main() {
     MetalDevice* self;
     bool deferred, stencil;
     uint8_t drop;  // the clear flags' bits: 2 depth, 4 stencil
+    // Likewise its colour's (ColorStoreCanWait), averaged into `average`
+    // first if a draw turns out to do just that (AverageInTile).
+    bool color = false, drop_color = false;
+    __unsafe_unretained id<MTLTexture> average = nil;
+    TileAverage average_at{};
     void operator()() const {
       __unsafe_unretained id<MTLRenderCommandEncoder> e = self->enc_;
+      if (average) {
+        const struct {
+          uint32_t at[2];
+          uint16_t order[4];
+        } to = {{average_at.x, average_at.y},
+                {average_at.order[0], average_at.order[1], average_at.order[2], average_at.order[3]}};
+        [e setRenderPipelineState:self->tile_average_];
+        [e setTileTexture:average atIndex:0];
+        [e setTileBytes:&to length:sizeof to atIndex:0];
+        [e dispatchThreadsPerTile:MTLSizeMake(kAverageTile / 2, kAverageTile / 2, 1)];
+      }
+      if (color) [e setColorStoreAction:drop_color ? MTLStoreActionDontCare : MTLStoreActionStore atIndex:0];
       if (deferred) {
         [e setDepthStoreAction:drop & 2 ? MTLStoreActionDontCare : MTLStoreActionStore];
         if (stencil) [e setStencilStoreAction:drop & 4 ? MTLStoreActionDontCare : MTLStoreActionStore];
@@ -7873,7 +7983,12 @@ void main() {
     const OpenStore o = deferred_;
     deferred_ = {};
     const uint64_t batch = rec_batch_;
-    Rec(PassEnd{this, o.depth != nil, o.stencil, 0});
+    __unsafe_unretained id<MTLTexture> const color = deferred_color_;
+    deferred_color_ = nil;
+    PassEnd end{this, o.depth != nil, o.stencil, 0};
+    end.color = color != nil;
+    Rec(end);
+    if (color) color_end_ = {batch == rec_batch_ ? color : nil, rec_.ops.empty() ? 0 : rec_.ops.back().at, batch, false};
     if (!o.depth || o.read || batch != rec_batch_) return;  // (batch: Rec handed it over)
     if (open_stores_batch_ != batch) open_stores_.clear();
     open_stores_batch_ = batch;
@@ -7900,6 +8015,18 @@ void main() {
       }
       return;
     }
+  }
+
+  // A pass on `targets` of the colours is about to be recorded, writing them
+  // whole (`whole`) or loading them: what the last pass left in one is not
+  // stored if nothing will have read it, as with the depth.
+  void DropCoveredStore(const __unsafe_unretained id<MTLTexture>* targets, int count, bool whole) {
+    if (!color_end_.tex || std::find(targets, targets + count, color_end_.tex) == targets + count) return;
+    if (whole && !color_end_.read && color_end_.batch == rec_batch_) {
+      reinterpret_cast<PassEnd*>(rec_.bytes.data() + color_end_.at)->drop_color = true;
+      if (perf_) pc_.color_drops++;
+    }
+    color_end_ = {};
   }
 
   // The depth textures the draw being recorded samples are stored: that of
@@ -7935,6 +8062,7 @@ void main() {
     uint8_t clear_stencil;
     bool covered;      // the first draw writes all of the colour (FirstDrawCovers)
     bool defer_store;  // the depth's and stencil's store left to PassEnd
+    bool defer_color;  // the colour's store left to PassEnd (ColorStoreCanWait)
     bool ml_into;  // the many lights' light drawn first (MlAddFlush)
     const RtManyLights* ml;
     // For the pass report: why it was opened, and the numbers (TexTag) of
@@ -8030,6 +8158,9 @@ void main() {
     pd.clear_stencil = clear_stencil_;
     pd.covered = covers_next_ && !depth_only_clear && !(clear_flags_ & 1) && !ml_into;
     if (perf_ && pd.covered) pc_.covered_loads++;
+    DropCoveredStore(pd.color, pd.targets, pd.covered || (pd.clear & 1));
+    pd.defer_color = pd.targets && !ml_into && ColorStoreCanWait();
+    if (pd.defer_color) deferred_color_ = pd.color[0];
     if (pd.depth && StoreCanWait()) {
       // (A clear reaches as far as the pass's smallest attachment.)
       bool whole = true;
@@ -8053,8 +8184,9 @@ void main() {
         // A clear clears every target, as D3D9's does.
         a.loadAction = (pd.clear & 1) ? MTLLoadActionClear : pd.covered ? MTLLoadActionDontCare : MTLLoadActionLoad;
         a.clearColor = pd.clear_color;
-        a.storeAction = MTLStoreActionStore;
+        a.storeAction = pd.defer_color ? MTLStoreActionUnknown : MTLStoreActionStore;
       }
+      if (pd.defer_color) rp.tileWidth = rp.tileHeight = kAverageTile;
       if (pd.depth) {
         rp.depthAttachment.texture = pd.depth;
         rp.depthAttachment.loadAction = (pd.clear & 2) ? MTLLoadActionClear : MTLLoadActionLoad;
@@ -9289,6 +9421,7 @@ void main() {
                                       options:MTLResourceStorageModeShared];
       }
       Settle();
+      if (color_end_.tex == tex) color_end_.read = true;
       EnsureFrame();
       __unsafe_unretained id<MTLTexture> src = tex;
       __unsafe_unretained id<MTLBuffer> out = readback_;
@@ -9958,7 +10091,7 @@ void main() {
   float sharpness_ = 0.5f;  // RECOMP_SHARPNESS
   OutputCurve output_curve_;  // RECOMP_OUTPUT_CURVE
   DepthClearOptions depth_clear_;  // RECOMP_SKIP_CLEARED_DEPTH_COPY, RECOMP_DEPTH_ONLY_CLEAR
-  PassActionOptions pass_actions_;  // RECOMP_SKIP_COVERED_LOAD, RECOMP_SKIP_CLEARED_STORE
+  PassActionOptions pass_actions_;  // RECOMP_SKIP_COVERED_LOAD, _CLEARED_STORE, RECOMP_AVERAGE_IN_TILE
   AutoHdr hdr_;               // RECOMP_HDR
   // The screen's EDR headroom (1: none), read on the main thread every
   // second or so, and the presents since; the encoding thread's smoothed
@@ -10023,6 +10156,18 @@ void main() {
     bool stencil = false, read = false;
   };
   bool covers_next_ = false, sampled_stores_ = false;
+  // RECOMP_AVERAGE_IN_TILE: its tile function (nil: off, or not on this
+  // GPU); the open pass's colour target if its store is left to PassEnd, and
+  // the last such pass ended (as OpenStore; `tex` nil: none).
+  struct ColorEnd {
+    __unsafe_unretained id<MTLTexture> tex = nil;
+    uint32_t at = 0;
+    uint64_t batch = 0;
+    bool read = false;
+  };
+  id<MTLRenderPipelineState> tile_average_ = nil;
+  __unsafe_unretained id<MTLTexture> deferred_color_ = nil;
+  ColorEnd color_end_;
   OpenStore deferred_;
   uint64_t rec_batch_ = 1, open_stores_batch_ = 0;
   std::vector<OpenStore> open_stores_;
@@ -10182,7 +10327,7 @@ void main() {
     uint64_t depth_passes = 0, bare_passes = 0, bare_splits = 0, idle_passes = 0, color_candidates = 0;
     // pass_actions.h: passes whose colour was not loaded, and depth and
     // stencil buffers a pass did not store.
-    uint64_t covered_loads = 0, depth_drops = 0, stencil_drops = 0;
+    uint64_t covered_loads = 0, depth_drops = 0, stencil_drops = 0, tile_averages = 0, color_drops = 0;
   };
   std::atomic<bool> perf_{false};
   std::atomic<bool> closing_{false};  // the device is going: prebuild blocks do nothing

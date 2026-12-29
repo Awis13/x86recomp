@@ -11,11 +11,24 @@
 //     both are in the recorded batch and nothing has sampled the buffer in
 //     between: otherwise it is stored, as the scene's always is.
 
+//   RECOMP_AVERAGE_IN_TILE: a pass that only averages the 2 x 2 texels of
+//     the R32F target drawn just before into a part of an R16F one half its
+//     size (a shadow map into its place in an atlas) becomes a tile function
+//     at the end of that target's own pass, which has the texels at hand:
+//     the pass, and the target's way out to memory and back, are saved. With
+//     RECOMP_SKIP_COVERED_LOAD the target is then not stored either where a
+//     later pass in the recorded batch writes it whole, nothing having read
+//     it. Proven like the covered loads, from both shaders' bytecode
+//     (hlsl::TexelAverage) and the draw's vertices and constants. Needs an
+//     Apple GPU of family 4 or later (tile functions).
+
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #include "runtime/gfx/device.h"
 #include "runtime/hlsl/hlsl.h"
@@ -25,17 +38,22 @@ namespace recomp::gfx {
 struct PassActionOptions {
   bool skip_covered_load = false;
   bool skip_cleared_store = false;
+  bool average_in_tile = false;
 };
 
-inline PassActionOptions ParsePassActionOptions(const char* covered_load, const char* cleared_store) {
+inline PassActionOptions ParsePassActionOptions(const char* covered_load, const char* cleared_store,
+                                                const char* average = nullptr) {
+  auto on = [](const char* v) { return v && v[0] == '1' && !v[1]; };
   PassActionOptions o;
-  o.skip_covered_load = covered_load && covered_load[0] == '1' && !covered_load[1];
-  o.skip_cleared_store = cleared_store && cleared_store[0] == '1' && !cleared_store[1];
+  o.skip_covered_load = on(covered_load);
+  o.skip_cleared_store = on(cleared_store);
+  o.average_in_tile = on(average);
   return o;
 }
 
 inline PassActionOptions PassActionOptionsFromEnv() {
-  return ParsePassActionOptions(std::getenv("RECOMP_SKIP_COVERED_LOAD"), std::getenv("RECOMP_SKIP_CLEARED_STORE"));
+  return ParsePassActionOptions(std::getenv("RECOMP_SKIP_COVERED_LOAD"), std::getenv("RECOMP_SKIP_CLEARED_STORE"),
+                                std::getenv("RECOMP_AVERAGE_IN_TILE"));
 }
 
 // A number the GPU's float arithmetic is exact on, whatever order or fusing
@@ -169,53 +187,144 @@ inline bool CoversViewport(const Vec4d (*tri)[3], uint32_t count, uint32_t w, ui
   return false;
 }
 
-// Whether the triangles of draw `d` write every pixel of a w x h viewport at
-// 0, 0, from its vertices as they are now. Only positions of floats, and
-// what CoversViewport and ExactPosition take.
-inline bool DrawCovers(const ShaderDraw& d, const hlsl::PositionCode& code, size_t inputs, uint32_t w, uint32_t h,
-                       uint32_t cull) {
-  if (d.prim < 4 || d.prim > 6 || d.primitives < 1 || d.primitives > 2 || d.instanced || inputs > 16) return false;
-  uint32_t used = 0;
+// The one or two triangles of a draw, as its vertices are now: their corners'
+// positions and inputs (those the position is made of, and of `also`, a mask
+// of input slots).
+struct Corners {
+  uint32_t triangles = 0;
+  Vec4d pos[2][3];
+  Vec4d in[2][3][16];
+};
+
+// Only positions of floats, and what ExactPosition takes; else false.
+inline bool ReadCorners(const ShaderDraw& d, const hlsl::PositionCode& code, size_t inputs, uint32_t also, Corners* c) {
+  if (d.prim < 4 || d.prim > 6 || d.primitives < 1 || d.primitives > 2 || inputs > 16) return false;
+  if (d.instanced) return false;
+  uint32_t used = also;
   for (const auto& o : code.ops)
     for (const auto& s : o.src)
       if (s.kind == hlsl::PositionCode::kInput) used |= 1u << s.num;
-  const uint32_t corners = d.prim == 4 ? d.primitives * 3 : d.primitives + 2;
-  Vec4d pos[6];
-  for (uint32_t i = 0; i < corners; i++) {
-    int64_t v = i;
-    if (d.indices) {
-      uint32_t at = 0;
-      if (d.index_size != 2 && d.index_size != 4) return false;
-      std::memcpy(&at, static_cast<const uint8_t*>(d.indices) + size_t(i) * d.index_size, d.index_size);
-      v = at;
-    }
-    v += d.base_vertex;
-    if (v < 0) return false;
-    Vec4d in[16];
-    for (size_t k = 0; k < inputs; k++) {
-      if (!(used & (1u << k))) continue;
-      in[k] = {0, 0, 0, 1};  // (D3D9's for what the declaration lacks)
-      if (k >= d.input_count) continue;
-      const VertexInput& e = d.inputs[k];
-      if (e.type >= 17 || e.stream >= 16 || !d.streams[e.stream].data) continue;
-      if (e.type > 3) return false;  // FLOAT1 to FLOAT4
-      const VertexStream& s = d.streams[e.stream];
-      float f[4];
-      const size_t bytes = (e.type + 1) * sizeof(float), at = size_t(v) * s.stride + e.offset;
-      if (at + bytes > s.size) return false;
-      std::memcpy(f, s.data + at, bytes);
-      for (size_t l = 0; l <= e.type; l++) in[k][l] = f[l];
-    }
-    if (!ExactPosition(code, in, d.vs_float, &pos[i])) return false;
-  }
-  Vec4d tri[2][3];
+  c->triangles = d.primitives;
   for (uint32_t t = 0; t < d.primitives; t++) {
     const uint32_t odd = t & 1;
-    if (d.prim == 4) tri[t][0] = pos[t * 3], tri[t][1] = pos[t * 3 + 1], tri[t][2] = pos[t * 3 + 2];
-    else if (d.prim == 5) tri[t][0] = pos[t + odd], tri[t][1] = pos[t + 1 - odd], tri[t][2] = pos[t + 2];
-    else tri[t][0] = pos[0], tri[t][1] = pos[t + 1], tri[t][2] = pos[t + 2];
+    const uint32_t of[3][3] = {{t * 3, t * 3 + 1, t * 3 + 2}, {t + odd, t + 1 - odd, t + 2}, {0, t + 1, t + 2}};
+    for (int k = 0; k < 3; k++) {
+      const uint32_t i = of[d.prim - 4][k];
+      int64_t v = i;
+      if (d.indices) {
+        uint32_t at = 0;
+        if (d.index_size != 2 && d.index_size != 4) return false;
+        std::memcpy(&at, static_cast<const uint8_t*>(d.indices) + size_t(i) * d.index_size, d.index_size);
+        v = at;
+      }
+      v += d.base_vertex;
+      if (v < 0) return false;
+      Vec4d(&in)[16] = c->in[t][k];
+      for (size_t n = 0; n < inputs; n++) {
+        if (!(used & (1u << n))) continue;
+        in[n] = {0, 0, 0, 1};  // (D3D9's for what the declaration lacks)
+        if (n >= d.input_count) continue;
+        const VertexInput& e = d.inputs[n];
+        if (e.type >= 17 || e.stream >= 16 || !d.streams[e.stream].data) continue;
+        if (e.type > 3) return false;  // FLOAT1 to FLOAT4
+        const VertexStream& s = d.streams[e.stream];
+        float f[4];
+        const size_t bytes = (e.type + 1) * sizeof(float), at = size_t(v) * s.stride + e.offset;
+        if (at + bytes > s.size) return false;
+        std::memcpy(f, s.data + at, bytes);
+        for (size_t l = 0; l <= e.type; l++) in[n][l] = f[l];
+      }
+      if (!ExactPosition(code, in, d.vs_float, &c->pos[t][k])) return false;
+    }
   }
-  return CoversViewport(tri, d.primitives, w, h, cull);
+  return true;
+}
+
+// Whether the triangles of draw `d` write every pixel of a w x h viewport at
+// 0, 0, from its vertices as they are now (ReadCorners, CoversViewport).
+inline bool DrawCovers(const ShaderDraw& d, const hlsl::PositionCode& code, size_t inputs, uint32_t w, uint32_t h,
+                       uint32_t cull) {
+  Corners c;
+  return ReadCorners(d, code, inputs, 0, &c) && CoversViewport(c.pos, c.triangles, w, h, cull);
+}
+
+// Where such an average goes: the pixel of the target that texels 0, 0 to
+// 1, 1 make, and the four in the order they are added (x + 2 y each).
+struct TileAverage {
+  uint32_t x = 0, y = 0;
+  uint8_t order[4] = {};
+};
+
+// Whether draw `d`, of pixel shader `a` and a vertex shader (`code`, its
+// position; `moved`, its varyings' lanes that are inputs') into a w x h
+// viewport at 0, 0, writes a square of size / 2 pixels, each the average of
+// "its" 2 x 2 texels of a size x size texture sampled at the nearest one,
+// and nothing else. All sizes powers of two and every number exact
+// (ExactOnGpu), as the coordinates may be a texel's very edge: Direct3D 9
+// has pixels' centres, not texels', on integers.
+inline bool AveragesInto(const ShaderDraw& d, const hlsl::PositionCode& code,
+                         const std::vector<hlsl::MovedLane>& moved, size_t inputs, const hlsl::TexelAverage& a,
+                         uint32_t size, uint32_t w, uint32_t h, uint32_t cull, TileAverage* out) {
+  auto pow2 = [](uint32_t v) { return v && v <= 16384 && !(v & (v - 1)); };
+  const uint32_t half = size / 2;
+  if (!pow2(size) || !pow2(w) || !pow2(h) || half < 1 || half > w || half > h) return false;
+  // The varying's two lanes, moved from the vertex.
+  const hlsl::MovedLane* uv[2] = {};
+  for (const hlsl::MovedLane& m : moved) {
+    if (!(m.varying == a.varying) || m.input >= inputs || m.input >= 16) continue;
+    if (m.lane == a.u) uv[0] = &m;
+    if (m.lane == a.v) uv[1] = &m;
+  }
+  if (!uv[0] || !uv[1]) return false;
+  Corners c;
+  if (!ReadCorners(d, code, inputs, 1u << uv[0]->input | 1u << uv[1]->input, &c)) return false;
+  // The square, in the pixels' own integers, y down.
+  double lo[2] = {1e9, 1e9}, hi[2] = {-1e9, -1e9};
+  auto pixel = [&](const Vec4d& p, int k) { return k ? (1.0 - p[1]) * h * 0.5 : (p[0] + 1.0) * w * 0.5; };
+  for (uint32_t t = 0; t < c.triangles; t++)
+    for (const Vec4d& p : c.pos[t])
+      for (int k = 0; k < 2; k++) {
+        lo[k] = std::min(lo[k], pixel(p, k));
+        hi[k] = std::max(hi[k], pixel(p, k));
+      }
+  for (int k = 0; k < 2; k++)
+    if (hi[k] - lo[k] != half || lo[k] != std::floor(lo[k]) || lo[k] < 0 || hi[k] > (k ? h : w)) return false;
+  // Its corners', and two texels further with each pixel: `at` those of its
+  // first pixel.
+  double at[2] = {};
+  Vec4d local[2][3];
+  for (uint32_t t = 0; t < c.triangles; t++)
+    for (int i = 0; i < 3; i++) {
+      for (int k = 0; k < 2; k++) {
+        const double p = pixel(c.pos[t][i], k), v = c.in[t][i][uv[k]->input][uv[k]->input_lane];
+        if ((p != lo[k] && p != hi[k]) || !ExactOnGpu(v)) return false;
+        const double first = v * size - 2.0 * (p - lo[k]);
+        if ((t || i) && first != at[k]) return false;
+        at[k] = first;
+      }
+      local[t][i] = c.pos[t][i];
+      local[t][i][0] = (pixel(c.pos[t][i], 0) - lo[0]) / half * 2.0 - 1.0;
+      local[t][i][1] = 1.0 - (pixel(c.pos[t][i], 1) - lo[1]) / half * 2.0;
+    }
+  if (!CoversViewport(local, c.triangles, half, half, cull)) return false;
+  // The four texels the first pixel reads.
+  uint32_t seen = 0;
+  for (int i = 0; i < 4; i++) {
+    uint32_t xy = 0;
+    for (int k = 0; k < 2; k++) {
+      const hlsl::TexelAverage::Offset& o = k ? a.tap[i].v : a.tap[i].u;
+      if (o.reg >= 0 && !d.ps_float) return false;
+      const double off = double(o.k) * (o.reg >= 0 ? double(d.ps_float[o.reg][o.lane]) : 1.0);
+      const double texel = std::floor(at[k] + off * size);
+      if (!ExactOnGpu(off) || (texel != 0.0 && texel != 1.0)) return false;
+      xy |= uint32_t(texel) << k;
+    }
+    out->order[i] = uint8_t(xy);
+    seen |= 1u << xy;
+  }
+  out->x = uint32_t(lo[0]);
+  out->y = uint32_t(lo[1]);
+  return seen == 0xF;
 }
 
 }  // namespace recomp::gfx

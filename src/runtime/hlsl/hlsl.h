@@ -196,6 +196,27 @@ struct PositionCode {
   std::vector<std::array<float, 4>> literals;  // the registers the shader defines
 };
 
+// Pixel shaders from bytecode: COLOR0's red is the average of four texels'
+// reds, 0.25 * dp4(texels, 1), each read from one 2D texture at a varying's
+// two lanes plus an offset of its own (texld; mov, add, mul, mad and dp4
+// followed through temporaries, ps_2_0 on). A shader that branches,
+// discards, writes depth or has more than kMaxInstructions has none.
+struct TexelAverage {
+  static constexpr size_t kMaxInstructions = 64;
+  struct Offset {  // k * c[reg]'s lane; k alone if reg is -1
+    float k = 0.0f;
+    int reg = -1;
+    uint8_t lane = 0;
+  };
+  struct Tap {
+    Offset u, v;
+  };
+  uint32_t sampler = 0;
+  Semantic varying;
+  uint8_t u = 0, v = 1;  // its lanes
+  Tap tap[4];            // in the order dp4 adds them
+};
+
 struct Program {
   Stage stage = Stage::Vertex;
   uint32_t major = 0, minor = 0;  // shader model
@@ -219,6 +240,8 @@ struct Program {
   // Vertex shaders from bytecode: how the position is computed; null if not
   // by such instructions alone. Not serialized.
   std::shared_ptr<const PositionCode> position_code;
+  // Pixel shaders from bytecode: null if not such a shader. Not serialized.
+  std::shared_ptr<const TexelAverage> texel_average;
   // Bytecode: the float registers c0-c255 read by number (not through a0
   // or aL, not ones the shader defines).
   std::bitset<256> float_reads;
@@ -226,12 +249,14 @@ struct Program {
   // skinned vertex shader's bone palette, c[n + a0.x]); -1: none.
   int rel_const_base = -1;
   // Bytecode with TranslateOptions::coverage: pixel shaders' alpha
-  // (PixelAlpha), vertex shaders' moved varying lanes (MovedLane). Not
-  // serialized: HLSL source has neither.
+  // (PixelAlpha), vertex shaders' moved varying lanes (MovedLane; without
+  // it those of shaders of up to TexelAverage::kMaxInstructions, for what
+  // they draw with such a pixel shader). Not serialized: HLSL source has
+  // neither.
   PixelAlpha pixel_alpha;
   std::vector<MovedLane> moved_lanes;
   // Set by TranslateBytecode without TranslateOptions::coverage: the two
-  // above were not looked for. False for HLSL source (Compile,
+  // above were not looked for (in every shader). False for HLSL source (Compile,
   // Deserialize), which has neither to look for.
   bool coverage_skipped = false;
   // Bytecode with TranslateOptions::ray_reflection: the sampler whose reads
