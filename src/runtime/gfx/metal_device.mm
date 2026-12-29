@@ -7748,6 +7748,16 @@ void main() {
            int(viewport_.height) >= pass_.h;
   }
 
+  // Whether the shader, its samplers' textures from `bound` on, samples `t`.
+  // (A texture may stay bound from an earlier draw to shaders without it.)
+  bool Reads(const Shader& sh, const TextureId* bound, uint32_t most, __unsafe_unretained id<MTLTexture> t) const {
+    for (uint32_t r = 0; r < std::min(sh.samplers, most); r++) {
+      if (sh.sampler_type[r] == hlsl::ParamType::Void) continue;
+      if (const Tex* e = FindTex(bound[r]); e && e->tex == t) return true;
+    }
+    return false;
+  }
+
   // RECOMP_SKIP_COVERED_LOAD (pass_actions.h): whether the draw being
   // recorded, its pass's first, writes every pixel of every colour target
   // whatever they hold, so that they need not be loaded: what
@@ -7767,8 +7777,7 @@ void main() {
       if (std::max<NSUInteger>(1, c.width >> pass_.level[i]) != w ||
           std::max<NSUInteger>(1, c.height >> pass_.level[i]) != h || !(ps.program->color_outputs & (1u << i)))
         return false;
-      for (TextureId t : d.textures)
-        if (const Tex* e = FindTex(t); e && e->tex == c) return false;
+      if (Reads(ps, d.textures, 16, c) || Reads(vs, d.textures + 16, 4, c)) return false;
     }
     if (pass_.depth) {
       // (A pass draws no further than its smallest attachment.)

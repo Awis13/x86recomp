@@ -185,8 +185,9 @@ std::vector<Scene> Scenes() {
   const St z{.ztest = 1, .zwrite = 1};
   // Four cascades a frame drawn into one map, each averaged into its
   // quarter of an atlas; the map's and the atlas's passes load nothing they
-  // need not, a quarter's pass keeps the others. The map's depth a plain
-  // buffer, then a texture that nothing samples.
+  // need not, a quarter's pass keeps the others. The map stays bound from
+  // its copy while the next cascade fills it, whose shader reads no texture.
+  // The map's depth a plain buffer, then a texture that nothing samples.
   for (const bool texture : {false, true})
     v.push_back({texture ? "cascades, the depth a texture" : "cascades", {12, 9, 9}, [z, texture](Rig& r) {
                  const TextureId map = r.d->CreateTexture(kN, kN, 1, Format::R32F, true);
@@ -198,7 +199,7 @@ std::vector<Scene> Scenes() {
                    for (int c = 0; c < 4; c++) {
                      r.Bind(map, depth, U, U);
                      r.Clear(6);
-                     r.Full(0, {-100, 0, 0, 0});
+                     r.Full(0, {-100, 0, 0, 0}, {}, 0, map);
                      const float o = float(c) * 0.1f + float(f) * 0.05f;
                      r.Quad(-0.8f + o, 0.7f, 0.1f + o, -0.2f, 0.5f, {5, 0, 0, 0}, z);
                      r.Quad(-0.3f + o, 0.3f, 0.4f + o, -0.6f, 0.3f, {20, 0, 0, 0}, z);
@@ -257,6 +258,10 @@ std::vector<Scene> Scenes() {
                  r.Bind(odd, 0, 300, 200);
                  r.Full(0, c);
                  r.Read(odd, 300, 200);
+                 // (One that reads the target it covers: only counted, what
+                 // it reads is not defined.)
+                 r.Bind(t, 0, U, U);
+                 r.Full(0, {}, {}, r.copy, t);
                }});
   // First draws that cover, over something else.
   v.push_back({"first draws that cover", {5, 0, 0}, [z](Rig& r) {
