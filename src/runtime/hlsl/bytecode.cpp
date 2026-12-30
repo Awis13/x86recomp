@@ -114,7 +114,13 @@ class Translator {
     out_->minor = minor_;
     Decode();
     Declare();
-    if (!pixel_) out_->position_matrix = PositionMatrix(&out_->position_note);
+    if (!pixel_) {
+      out_->position_matrix = PositionMatrix(&out_->position_note);
+      out_->position_code = PositionCodeOf();
+      if (!coverage_ && ins_.size() <= TexelAverage::kMaxInstructions) out_->moved_lanes = MovedLanes();
+    } else {
+      out_->texel_average = TexelAverageOf();
+    }
     if (coverage_ && ins_.size() <= kCoverageInstructions) {
       if (pixel_) out_->pixel_alpha = PixelAlphaOf();
       else out_->moved_lanes = MovedLanes();
@@ -363,6 +369,96 @@ class Translator {
         return -1;
       }
     return int(b);
+  }
+
+  // Program::position_code: from the last instruction back, those that write
+  // a lane the position still needs; null if one of them is not followed.
+  std::shared_ptr<const PositionCode> PositionCodeOf() const {
+    size_t end = ins_.size();
+    for (size_t i = 0; i < ins_.size(); i++) {
+      if (ins_[i].op == RET) {
+        end = i;  // the end of main (subroutines follow, not called: below)
+        break;
+      }
+      if (!HasDst(ins_[i].op) && ins_[i].op != NOP) return nullptr;  // flow control
+    }
+    auto code = std::make_shared<PositionCode>();
+    std::map<uint32_t, uint32_t> need;  // of each temporary, the lanes read later
+    uint32_t need_pos = 0xF;
+    std::map<uint32_t, uint8_t> literal;
+    auto is_pos = [&](const Param& p) {
+      if (major_ < 3) return p.type == RASTOUT && p.num == 0;
+      auto it = vs3_outputs_.find(p.num);
+      return p.type == OUTPUT && it != vs3_outputs_.end() && it->second.usage == kPosition && it->second.index == 0;
+    };
+    for (size_t i = end; i-- > 0;) {
+      const Ins& in = ins_[i];
+      if (!in.has_dst || in.op == DCL || in.op == DEF || in.op == DEFI || in.op == DEFB) continue;
+      const bool pos = is_pos(in.dst);
+      if (in.dst.rel) return nullptr;
+      if (!pos && in.dst.type != TEMP) continue;  // another output, a0
+      uint32_t& lanes = pos ? need_pos : need[in.dst.num];
+      // (A matrix product's or sincos's lanes are not all in its mask's
+      // terms: any write to a register needed ends the search, below.)
+      if (!lanes || (!(lanes & in.dst.mask) && in.op <= DP4)) continue;
+      PositionCode::Op o;
+      size_t sources = 2;
+      switch (in.op) {
+        case MOV: o.op = PositionCode::kMov; sources = 1; break;
+        case ADD: o.op = PositionCode::kAdd; break;
+        case SUB: o.op = PositionCode::kSub; break;
+        case MUL: o.op = PositionCode::kMul; break;
+        case MAD: o.op = PositionCode::kMad; sources = 3; break;
+        case DP3: o.op = PositionCode::kDp3; break;
+        case DP4: o.op = PositionCode::kDp4; break;
+        default: return nullptr;
+      }
+      if (in.predicated || (in.dst.mod & 1) || in.dst.shift || in.src.size() != sources || in.dst.num >= 0xFF ||
+          code->ops.size() >= PositionCode::kMaxOps)
+        return nullptr;
+      o.mask = uint8_t(in.dst.mask);
+      o.dst = pos ? PositionCode::kPositionDst : uint8_t(in.dst.num);
+      lanes &= ~in.dst.mask;
+      for (size_t k = 0; k < sources; k++) {
+        const Param& p = in.src[k];
+        PositionCode::Src& s = o.src[k];
+        if (p.rel || p.mod > 1 || p.num > 0xFF) return nullptr;
+        s.negate = p.mod == 1;
+        s.swizzle = uint8_t(p.swz);
+        s.num = uint8_t(p.num);
+        if (p.type == TEMP) {
+          s.kind = PositionCode::kTemp;
+          const uint32_t read = o.op == PositionCode::kDp3 ? 7u : o.op == PositionCode::kDp4 ? 0xFu : in.dst.mask;
+          for (uint32_t l = 0; l < 4; l++)
+            if (read & (1u << l)) need[p.num] |= 1u << ((p.swz >> (l * 2)) & 3);
+        } else if (p.type == INPUT) {
+          auto it = vs_inputs_.find(p.num);
+          if (it == vs_inputs_.end()) return nullptr;
+          s.kind = PositionCode::kInput;
+          s.num = uint8_t(std::distance(vs_inputs_.begin(), it));
+        } else if (p.type == CONST) {
+          auto def = defs_.find(p.num);
+          s.kind = def == defs_.end() ? PositionCode::kConst : PositionCode::kLiteral;
+          if (def != defs_.end()) {
+            auto [it, fresh] = literal.try_emplace(p.num, uint8_t(code->literals.size()));
+            if (fresh) {
+              std::array<float, 4> v;
+              std::memcpy(v.data(), def->second.data(), sizeof v);
+              code->literals.push_back(v);
+            }
+            s.num = it->second;
+          }
+        } else {
+          return nullptr;
+        }
+      }
+      code->ops.push_back(o);
+    }
+    if (need_pos) return nullptr;
+    for (const auto& [reg, lanes] : need)
+      if (lanes) return nullptr;  // read before it is written
+    std::reverse(code->ops.begin(), code->ops.end());
+    return code;
   }
 
   // ---- the pixel's alpha (Program::pixel_alpha)
@@ -996,6 +1092,162 @@ class Translator {
       }
     }
     return r;
+  }
+
+  // ---- pixel shaders that average four texels (Program::texel_average)
+
+  // What a component of a register holds, as far as TexelAverageOf follows
+  // it: a number `k`; a float register's lane times k; a varying's lane plus
+  // either (reg -1: plus k); a channel of the sample `tap`; or k times the
+  // sum of four samples' reds.
+  struct Term {
+    enum Kind : uint8_t { kUnknown, kNumber, kConstant, kCoord, kTexel, kSum } kind = kUnknown;
+    float k = 0.0f;
+    int reg = -1;
+    uint8_t reg_lane = 0;
+    Semantic var;
+    uint8_t lane = 0;  // the varying's, or the texel's channel
+    uint8_t tap = 0;
+    std::array<uint8_t, 4> taps{};
+  };
+  using Terms = std::array<Term, 4>;
+
+  static Term Times(Term a, Term b) {
+    if (a.kind != Term::kNumber) std::swap(a, b);
+    if (a.kind != Term::kNumber || (b.kind != Term::kNumber && b.kind != Term::kConstant && b.kind != Term::kSum))
+      return Term{};
+    b.k *= a.k;
+    return b;
+  }
+  static Term Plus(Term a, Term b) {
+    if (a.kind == Term::kNumber && b.kind == Term::kNumber) {
+      a.k += b.k;
+      return a;
+    }
+    if (a.kind != Term::kCoord) std::swap(a, b);
+    // (One offset: to a varying as it was interpolated.)
+    if (a.kind != Term::kCoord || a.reg >= 0 || a.k != 0.0f || (b.kind != Term::kNumber && b.kind != Term::kConstant))
+      return Term{};
+    a.k = b.k;
+    a.reg = b.reg;
+    a.reg_lane = b.reg_lane;
+    return a;
+  }
+
+  Term TermSrc(const Param& p, int lane, const std::map<uint32_t, Terms>& temps) const {
+    Term t;
+    if (p.rel || p.mod > 1) return t;
+    const uint8_t c = uint8_t((p.swz >> (2 * lane)) & 3);
+    if (p.type == TEMP) {
+      auto it = temps.find(p.num);
+      if (it != temps.end()) t = it->second[c];
+      else t.kind = Term::kNumber;  // (temporaries start at 0)
+    } else if (p.type == CONST) {
+      auto it = defs_.find(p.num);
+      if (it != defs_.end()) {
+        t.kind = Term::kNumber;
+        std::memcpy(&t.k, &it->second[c], 4);
+      } else if (p.num < 256) {
+        t.kind = Term::kConstant;
+        t.k = 1.0f;
+        t.reg = int(p.num);
+        t.reg_lane = c;
+      }
+    } else if (major_ >= 3 ? p.type == INPUT : p.type == TEXTURE) {
+      t.var = {kTexcoord, p.num};
+      if (major_ >= 3) {
+        auto it = ps3_inputs_.find(p.num);
+        if (it == ps3_inputs_.end()) return Term{};
+        t.var = it->second.first;
+      }
+      if (t.var.usage != kTexcoord) return Term{};
+      t.kind = Term::kCoord;
+      t.lane = c;
+    }
+    if (p.mod == 1) {
+      if (t.kind == Term::kCoord || t.kind == Term::kTexel) return Term{};
+      t.k = -t.k;
+    }
+    return t;
+  }
+
+  std::shared_ptr<const TexelAverage> TexelAverageOf() const {
+    if (major_ < 2 || ins_.size() > TexelAverage::kMaxInstructions) return nullptr;
+    TexelAverage a;
+    uint32_t taps = 0;
+    std::map<uint32_t, Terms> temps;
+    Terms oc0{};
+    for (const Ins& in : ins_) {
+      if (in.op == DCL || in.op == DEF || in.op == DEFI || in.op == DEFB || in.op == NOP) continue;
+      if (in.op == RET) break;
+      if (!HasDst(in.op) || in.op == TEXKILL || in.dst.type == DEPTHOUT || in.dst.rel) return nullptr;
+      const std::vector<Param>& s = in.src;
+      auto src = [&](size_t i, int l) { return TermSrc(s[i], l, temps); };
+      Terms v{};
+      if (in.op == TEX && in.ctl == 0 && s.size() == 2) {
+        // One texture, at one varying's lanes; four samples, no more.
+        const Term cu = src(0, 0), cv = src(0, 1);
+        auto type = sampler_type_.find(s[1].num);
+        if (taps == 4 || cu.kind != Term::kCoord || cv.kind != Term::kCoord || !(cu.var == cv.var) ||
+            s[1].swz != 0xE4 || type == sampler_type_.end() || type->second != ParamType::Sampler2D)
+          return nullptr;
+        if (taps == 0) {
+          a.sampler = s[1].num;
+          a.varying = cu.var;
+          a.u = cu.lane;
+          a.v = cv.lane;
+        } else if (a.sampler != s[1].num || !(a.varying == cu.var) || a.u != cu.lane || a.v != cv.lane) {
+          return nullptr;
+        }
+        a.tap[taps] = {{cu.k, cu.reg, cu.reg_lane}, {cv.k, cv.reg, cv.reg_lane}};
+        for (int l = 0; l < 4; l++) {
+          v[size_t(l)].kind = Term::kTexel;
+          v[size_t(l)].lane = uint8_t(l);
+          v[size_t(l)].tap = uint8_t(taps);
+        }
+        taps++;
+      } else if (in.op == TEX || in.op == TEXLDL || in.op == TEXLDD) {
+        return nullptr;
+      } else if (in.op == DP4 && s.size() == 2) {
+        // Four samples' reds, each times 1.
+        for (size_t k = 0; k < 2; k++) {
+          Term sum;
+          uint32_t seen = 0;
+          for (int l = 0; l < 4; l++) {
+            const Term t = src(k, l), one = src(1 - k, l);
+            if (t.kind != Term::kTexel || t.lane != 0 || one.kind != Term::kNumber || one.k != 1.0f) break;
+            sum.taps[size_t(l)] = t.tap;
+            seen |= 1u << t.tap;
+          }
+          if (seen != 0xF) continue;
+          sum.kind = Term::kSum;
+          sum.k = 1.0f;
+          v.fill(sum);
+        }
+      } else {
+        for (int l = 0; l < 4; l++) {
+          if (!(in.dst.mask & (1u << l))) continue;
+          Term& t = v[size_t(l)];
+          if (in.op == MOV && s.size() == 1) t = src(0, l);
+          else if (in.op == ADD && s.size() == 2) t = Plus(src(0, l), src(1, l));
+          else if (in.op == MUL && s.size() == 2) t = Times(src(0, l), src(1, l));
+          else if (in.op == MAD && s.size() == 3) t = Plus(Times(src(0, l), src(1, l)), src(2, l));
+        }
+      }
+      Term zero;
+      zero.kind = Term::kNumber;
+      Terms* to = in.dst.type == TEMP ? &temps.try_emplace(in.dst.num, Terms{zero, zero, zero, zero}).first->second
+                  : in.dst.type == COLOROUT && in.dst.num == 0 ? &oc0
+                                                               : nullptr;
+      if (!to) continue;
+      const bool plain = !in.predicated && !(in.dst.mod & 1) && !in.dst.shift;
+      for (int l = 0; l < 4; l++)
+        if (in.dst.mask & (1u << l)) (*to)[size_t(l)] = plain ? v[size_t(l)] : Term{};
+    }
+    if (oc0[0].kind != Term::kSum || oc0[0].k != 0.25f) return nullptr;
+    TexelAverage r = a;
+    for (size_t i = 0; i < 4; i++) r.tap[i] = a.tap[oc0[0].taps[i]];
+    return std::make_shared<const TexelAverage>(r);
   }
 
   // ---- declarations: registers used, inputs, outputs, samplers

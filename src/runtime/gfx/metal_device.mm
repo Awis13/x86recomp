@@ -87,6 +87,7 @@
 #include "runtime/gfx/auto_hdr.h"
 #include "runtime/gfx/depth_clear.h"
 #include "runtime/gfx/output_curve.h"
+#include "runtime/gfx/pass_actions.h"
 #include "runtime/gfx/rcas.h"
 #include "runtime/gfx/reversed_z.h"
 #include "runtime/gfx/rt_accumulate.h"
@@ -628,6 +629,8 @@ class MetalDevice final : public Device {
       output_curve_ = ParseOutputCurve(std::getenv("RECOMP_OUTPUT_CURVE"));
       // RECOMP_SKIP_CLEARED_DEPTH_COPY, RECOMP_DEPTH_ONLY_CLEAR (depth_clear.h).
       depth_clear_ = DepthClearOptionsFromEnv();
+      pass_actions_ = PassActionOptionsFromEnv();
+      if (pass_actions_.average_in_tile) MakeTileAverage();
       if (output_curve_.kind == OutputCurve::kBt709)
         std::fprintf(stderr, "gfx: output curve: sRGB decoded, BT.709 encoded\n");
       else if (output_curve_.kind == OutputCurve::kPower)
@@ -964,6 +967,20 @@ class MetalDevice final : public Device {
                     double(c.depth_passes) / f, double(c.bare_passes) / f, loads, double(c.bare_splits) / f,
                     double(c.idle_passes) / f, double(c.color_candidates) / f);
       out += b;
+      if (tile_average_) {
+        std::snprintf(b, sizeof b, "; %.2f averaged in the tile, %.2f of what they read not stored",
+                      double(c.tile_averages) / f, double(c.color_drops) / f);
+        out += b;
+      }
+      if (pass_actions_.skip_covered_load || pass_actions_.skip_cleared_store) {
+        std::snprintf(b, sizeof b,
+                      "; %.2f of those covered for sure, not loaded%s; stores left out before a clear: %.2f depth, "
+                      "%.2f stencil%s",
+                      double(c.covered_loads) / f, pass_actions_.skip_covered_load ? "" : " (off)",
+                      double(c.depth_drops) / f, double(c.stencil_drops) / f,
+                      pass_actions_.skip_cleared_store ? "" : " (off)");
+        out += b;
+      }
     }
     if (archive_) {
       // Lookups in the pipeline archive (found or not, and the time the
@@ -1214,7 +1231,10 @@ class MetalDevice final : public Device {
     t.opaque = !rt && fmt == Format::X8R8G8B8;
     int rw = w, rh = h;
     t.scaled = rt && ScaledSize(w, h, &rw, &rh, &t.scene);
-    t.tex = NewTexture(MTLTextureType2D, TexFormat(fmt), rw, rh, levels, rt, t.opaque);
+    // (AverageInTile writes it from a tile function.)
+    const bool averaged = tile_average_ && rt && fmt == Format::R16F && levels == 1 && !t.scaled;
+    t.tex = NewTexture(MTLTextureType2D, TexFormat(fmt), rw, rh, levels, rt, t.opaque,
+                       averaged ? MTLTextureUsageShaderWrite : 0);
     if (perf_) pc_.textures++;
     if (!t.tex) {
       WarnF("gfx: CreateTexture %dx%d x%d fmt %u failed\n", w, h, levels, unsigned(fmt));
@@ -1320,6 +1340,7 @@ class MetalDevice final : public Device {
     // by TAA.
     Depth d = NewDepth(rw, rh, fmt, scaled || scene);
     d.scaled = scaled;
+    d.scene = scene;
     if (!d.tex) return 0;
     if (perf_) pc_.depths++;
     DepthId did = next_id_++;
@@ -1337,6 +1358,7 @@ class MetalDevice final : public Device {
     if (!d.tex) return 0;
     if (perf_) pc_.depths++;
     d.scaled = scaled;
+    d.scene = scene;
     Tex t;
     t.scaled = scaled;
     t.scene = scene;
@@ -1414,6 +1436,7 @@ class MetalDevice final : public Device {
         if (t) t->used = serial_;
       end_why_ = PassWhy::Blit;
       Settle();
+      if (color_end_.tex == s) color_end_.read = true;
       EnsureFrame();
       const int sl = src.tex ? src.level : 0, dl = dst.tex ? dst.level : 0;
       const bool copy = a.right - a.left == b.right - b.left &&
@@ -2348,6 +2371,11 @@ class MetalDevice final : public Device {
       sh.float_regs = prog.float_regs;
       sh.position_matrix = prog.position_matrix;
       sh.position_note = prog.position_note;
+      if (pass_actions_.skip_covered_load || tile_average_) sh.position_code = prog.position_code;
+      if (tile_average_) {
+        sh.moved = prog.moved_lanes;
+        sh.average = prog.texel_average;
+      }
       sh.float_reads = prog.float_reads;
       sh.rel_const_base = prog.rel_const_base;
       for (size_t i = 0; i < prog.inputs.size(); i++) {
@@ -2899,6 +2927,7 @@ class MetalDevice final : public Device {
     if (vit == shaders_.end() || pit == shaders_.end()) return;
     const Shader& vs = vit->second;
     const Shader& ps = pit->second;
+    if (sampled_stores_) KeepSampledStores(d, vs, ps);
     // The device's own lighting of the local lights (MlAt): the G-buffer
     // noted; before the first volume, lit; the volumes left out with Only.
     if (ps.light_volume_on) {
@@ -2978,14 +3007,21 @@ class MetalDevice final : public Device {
     // that needs it; a pass this draw opens is opened as the draw goes, and
     // remembered by the pixel shader the game named.
     if (enc_open_ && pass_bare_ && !bare) BareSplit();
+    if (color_end_.tex) {
+      if (!enc_open_ && AverageInTile(d, vs, ps, tri, count)) return;
+      if (Reads(ps, d.textures, 16, color_end_.tex) || Reads(vs, d.textures + 16, 4, color_end_.tex))
+        color_end_.read = true;
+    }
     const bool opens = !enc_open_;
     const bool cleared = (clear_flags_ & 1) != 0;
     bare_next_ = bare;
     open_ps_ = d.ps;
+    covers_next_ = opens && !cleared && pass_actions_.skip_covered_load && FirstDrawCovers(d, vs, ps, tri, count);
     const bool begun = BeginDraw();
-    bare_next_ = false;
+    bare_next_ = covers_next_ = false;
     open_ps_ = 0;
     if (!begun) return;
+    if (opens && sampled_stores_) KeepSampledStores(d, vs, ps);  // (again: the pass it opened)
     if (keeps_depth) pass_depth_used_ = true;
     if (opens && !cleared && perf_ && ColorLoadCandidate(ps, tri, count, depth_draw)) pc_.color_candidates++;
     if (pass_.scene && !pass_.low) frame_scene_ = true;
@@ -6405,6 +6441,7 @@ void main() {
     bool stencil = false;
     float bias_scale = 8388608.0f;  // float depth: 2^23 per unit of depth range
     bool scaled = false;  // at the internal resolution (ScaledSize)
+    bool scene = false;   // as Tex's
     WDepth wd;            // the projection draws from w use (reversed_z.h)
     uint64_t rt_epoch = 0, rt_camera = 0;  // as Tex's (RtNoteWrites)
   };
@@ -6435,11 +6472,13 @@ void main() {
     uint32_t float_regs = 0;
     int position_matrix = -1;  // hlsl::Program's, vertex shaders
     std::string position_note;
+    std::shared_ptr<const hlsl::PositionCode> position_code;  // kept for FirstDrawCovers
+    std::shared_ptr<const hlsl::TexelAverage> average;  // pixel shaders: kept for AverageInTile
     int pos_slot = -1;   // vertex shaders: the input slot of POSITION0 (-1: none)
     bool blend = false;  // vertex shaders: blend weights or indices among the inputs
     // Vertex shaders: the input slots of TEXCOORD0-7 and COLOR0 (-1: none);
-    // while ray tracing is on, the varying lanes moved from inputs
-    // (hlsl::Program::moved_lanes).
+    // while ray tracing or AverageInTile is on, the varying lanes moved
+    // from inputs (hlsl::Program::moved_lanes).
     std::array<int8_t, 8> tex_slot{-1, -1, -1, -1, -1, -1, -1, -1};
     int color0_slot = -1;
     std::vector<hlsl::MovedLane> moved;
@@ -6989,6 +7028,7 @@ void main() {
     {
       std::lock_guard<std::mutex> l(q_mu_);
       batches_.push_back(std::move(rec_));
+      rec_batch_++;
       submitted_++;
       if (!free_batches_.empty()) {
         next = std::move(free_batches_.back());
@@ -7167,6 +7207,7 @@ void main() {
       }
     }
     frame_first_pass_ = true;
+    sampled_stores_ = false;
     slot_ = (slot_ + 1) % kSlots;
     // The slot's last frame is done: a frame that took more (a level's
     // texture uploads: hundreds of MB, several times that with DXT decoded)
@@ -7727,6 +7768,127 @@ void main() {
            int(viewport_.height) >= pass_.h;
   }
 
+  // RECOMP_AVERAGE_IN_TILE (pass_actions.h): the tile function, over tiles of
+  // kAverageTile pixels a side; `order`, each texel's place (x + 2 y), as the
+  // shader adds them.
+  static constexpr NSUInteger kAverageTile = 32;
+  void MakeTileAverage() {
+    if (![dev_ supportsFamily:MTLGPUFamilyApple4]) return;
+    static NSString* const src = @R"(
+#include <metal_stdlib>
+using namespace metal;
+struct Pixel { float r [[color(0)]]; };
+struct To { uint2 at; ushort4 order; };
+kernel void average(imageblock<Pixel, imageblock_layout_implicit> tile, texture2d<float, access::write> to [[texture(0)]],
+                    constant To& d [[buffer(0)]], ushort2 p [[thread_position_in_threadgroup]],
+                    uint2 group [[threadgroup_position_in_grid]], ushort2 size [[threads_per_threadgroup]]) {
+  float4 v;
+  for (ushort i = 0; i < 4; i++) v[i] = tile.read(p * 2 + ushort2(d.order[i] & 1, d.order[i] >> 1)).r;
+  to.write(float4(dot(v, float4(1.0)) * 0.25, 0, 0, 0), d.at + group * uint2(size) + uint2(p));
+}
+)";
+    NSError* err = nil;
+    id<MTLLibrary> lib = [dev_ newLibraryWithSource:src options:nil error:&err];
+    if (lib) {
+      MTLTileRenderPipelineDescriptor* td = [MTLTileRenderPipelineDescriptor new];
+      td.tileFunction = [lib newFunctionWithName:@"average"];
+      td.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
+      tile_average_ = [dev_ newRenderPipelineStateWithTileDescriptor:td options:0 reflection:nil error:&err];
+    }
+    if (!tile_average_) WarnF("gfx: no averages in the tile: %s\n", err.localizedDescription.UTF8String);
+  }
+
+  // Whether the pass about to open may have its colour's store left to
+  // PassEnd, and be averaged there: a target like a shadow map's, that
+  // nothing of the device's own reads.
+  bool ColorStoreCanWait() const {
+    if (!tile_average_ || sync_ || rt_ || pass_.targets != 1 || pass_.scaled || pass_.scene || pass_.level[0]) return false;
+    __unsafe_unretained id<MTLTexture> c = pass_.color[0];
+    return c.pixelFormat == MTLPixelFormatR32Float && c.width == c.height && c.width >= 2 * kAverageTile &&
+           !(c.width & (c.width - 1)) && c.mipmapLevelCount == 1 && c.sampleCount == 1;
+  }
+
+  // Whether the draw, which would open a pass, is one that averages the
+  // target of the pass just ended into its own (AveragesInto): then that
+  // pass's end does it.
+  bool AverageInTile(const ShaderDraw& d, const Shader& vs, const Shader& ps, bool tri, uint32_t count) {
+    const ColorEnd& c = color_end_;
+    // (Nothing recorded since that end, which is still in this batch.)
+    if (!ps.average || !vs.position_code || c.batch != rec_batch_ || rec_.ops.empty() || rec_.ops.back().at != c.at)
+      return false;
+    __unsafe_unretained id<MTLTexture> to = pass_.color[0];
+    if (pass_.targets != 1 || pass_.depth || pass_.scaled || pass_.scene || pass_.level[0] || clear_flags_ ||
+        to.pixelFormat != MTLPixelFormatR16Float || !(to.usage & MTLTextureUsageShaderWrite) ||
+        viewport_.width != uint32_t(pass_.w) || viewport_.height != uint32_t(pass_.h) ||
+        !ColorLoadCandidate(ps, tri, count, false))
+      return false;
+    const uint32_t s = ps.average->sampler;
+    Tex* const from = s < 16 ? FindTex(d.textures[s]) : nullptr;
+    if (!from || from->tex != c.tex || from->depth) return false;
+    // (MAGFILTER, MINFILTER and SRGBTEXTURE.)
+    if (d.sampler_states[s][5] != 1 || d.sampler_states[s][6] != 1 || d.sampler_states[s][11]) return false;
+    TileAverage a;
+    if (!AveragesInto(d, *vs.position_code, vs.moved, vs.inputs, *ps.average, uint32_t(c.tex.width), uint32_t(pass_.w),
+                      uint32_t(pass_.h), rs_[22], &a))
+      return false;
+    PassEnd* const end = reinterpret_cast<PassEnd*>(rec_.bytes.data() + c.at);
+    if (end->average) return false;  // (one each)
+    end->average = to;
+    end->average_at = a;
+    from->used = serial_;
+    if (Tex* t = FindTex(pass_.ids[0])) t->used = serial_;
+    if (perf_) pc_.tile_averages++;
+    return true;
+  }
+
+  // Whether the shader, its samplers' textures from `bound` on, samples `t`.
+  // (A texture may stay bound from an earlier draw to shaders without it.)
+  bool Reads(const Shader& sh, const TextureId* bound, uint32_t most, __unsafe_unretained id<MTLTexture> t) const {
+    for (uint32_t r = 0; r < std::min(sh.samplers, most); r++) {
+      if (sh.sampler_type[r] == hlsl::ParamType::Void) continue;
+      if (const Tex* e = FindTex(bound[r]); e && e->tex == t) return true;
+    }
+    return false;
+  }
+
+  // RECOMP_SKIP_COVERED_LOAD (pass_actions.h): whether the draw being
+  // recorded, its pass's first, writes every pixel of every colour target
+  // whatever they hold, so that they need not be loaded: what
+  // ColorLoadCandidate asks, a depth test only where it surely passes, and
+  // its triangles proven to cover them. Not at another resolution than the
+  // game's, nor where the draw may be jittered; and not one that reads a
+  // target it draws to.
+  bool FirstDrawCovers(const ShaderDraw& d, const Shader& vs, const Shader& ps, bool tri, uint32_t count) const {
+    if (!vs.position_code || !ps.program || ps.program->writes_depth || !ColorLoadCandidate(ps, tri, count, false))
+      return false;
+    if (pass_.scaled || (pass_.scene && Temporal()) || viewport_.width != uint32_t(pass_.w) ||
+        viewport_.height != uint32_t(pass_.h))
+      return false;
+    const NSUInteger w = NSUInteger(pass_.w), h = NSUInteger(pass_.h);
+    for (int i = 0; i < pass_.targets; i++) {
+      __unsafe_unretained id<MTLTexture> c = pass_.color[i];
+      if (std::max<NSUInteger>(1, c.width >> pass_.level[i]) != w ||
+          std::max<NSUInteger>(1, c.height >> pass_.level[i]) != h || !(ps.program->color_outputs & (1u << i)))
+        return false;
+      if (Reads(ps, d.textures, 16, c) || Reads(vs, d.textures + 16, 4, c)) return false;
+    }
+    if (pass_.depth) {
+      // (A pass draws no further than its smallest attachment.)
+      if (pass_.proxy || pass_.depth.width < w || pass_.depth.height < h) return false;
+      if (pass_.stencil && rs_[52]) return false;
+      // Bias and depth from w (ClipState) move the depth it is clipped at.
+      if (rs_[195] || rs_[47]) return false;
+      WProjection p;
+      if (wvp_reg_ >= 0 && vs.position_matrix == wvp_reg_ && d.vs_float && PerspectiveOf(d.vs_float + wvp_reg_, &p))
+        return false;
+      // A depth test: ALWAYS, or LESSEQUAL over the pass's own clear to 1
+      // (nothing is further).
+      const bool cleared_far = (clear_flags_ & 2) && clear_depth_ == (pass_.reversed ? 0.0 : 1.0);
+      if (rs_[7] && rs_[23] != 8 && !(rs_[23] == 4 && cleared_far)) return false;
+    }
+    return DrawCovers(d, *vs.position_code, vs.inputs, uint32_t(w), uint32_t(h), rs_[22]);
+  }
+
   void SetPass(const Pass& p) {
     if (p.Same(pass_) && p.targets == pass_.targets) return;
     end_why_ = PassWhy::Target;
@@ -7752,11 +7914,10 @@ void main() {
 
   // Ends the encoders (a pending clear left pending).
   void EndEncoders() {
-    if (enc_open_) PassEnded();
-    if (enc_open_) Rec([this] {
-      [enc_ endEncoding];
-      enc_ = nil;
-    });
+    if (enc_open_) {
+      PassEnded();
+      RecordPassEnd();
+    }
     enc_open_ = false;
     if (blit_open_) Rec([this] {
       [blit_ endEncoding];
@@ -7764,6 +7925,127 @@ void main() {
     });
     blit_open_ = false;
     end_why_ = PassWhy::Other;  // (a caller's reason is for this call)
+  }
+
+  // The end of a render pass, as recorded. With `deferred` the pass was
+  // opened with its depth's (and stencil's) store action left open, given
+  // here: `drop` is changed in the recorded batch if a later pass turns out
+  // to clear them (DropClearedStores).
+  struct PassEnd {
+    MetalDevice* self;
+    bool deferred, stencil;
+    uint8_t drop;  // the clear flags' bits: 2 depth, 4 stencil
+    // Likewise its colour's (ColorStoreCanWait), averaged into `average`
+    // first if a draw turns out to do just that (AverageInTile).
+    bool color = false, drop_color = false;
+    __unsafe_unretained id<MTLTexture> average = nil;
+    TileAverage average_at{};
+    void operator()() const {
+      __unsafe_unretained id<MTLRenderCommandEncoder> e = self->enc_;
+      if (average) {
+        const struct {
+          uint32_t at[2];
+          uint16_t order[4];
+        } to = {{average_at.x, average_at.y},
+                {average_at.order[0], average_at.order[1], average_at.order[2], average_at.order[3]}};
+        [e setRenderPipelineState:self->tile_average_];
+        [e setTileTexture:average atIndex:0];
+        [e setTileBytes:&to length:sizeof to atIndex:0];
+        [e dispatchThreadsPerTile:MTLSizeMake(kAverageTile / 2, kAverageTile / 2, 1)];
+      }
+      if (color) [e setColorStoreAction:drop_color ? MTLStoreActionDontCare : MTLStoreActionStore atIndex:0];
+      if (deferred) {
+        [e setDepthStoreAction:drop & 2 ? MTLStoreActionDontCare : MTLStoreActionStore];
+        if (stencil) [e setStencilStoreAction:drop & 4 ? MTLStoreActionDontCare : MTLStoreActionStore];
+        if (self->gp_on_) self->GpDropped(drop);
+      }
+      [e endEncoding];
+      self->enc_ = nil;
+    }
+  };
+
+  // Whether the depth buffer of the pass about to open may have its store
+  // left to PassEnd: nothing reads it but passes that attach it, which all
+  // open in BeginPassEncoder, and, for a depth texture (INTZ), draws that
+  // sample it (KeepSampledStores). Not so the scene's, which the upscaler
+  // and its full-size copies (DepthProxy) read, nor any while rays are
+  // traced (from the depth of what a draw samples, later too).
+  bool StoreCanWait() const {
+    if (!pass_actions_.skip_cleared_store || sync_ || !pass_.depth || pass_.proxy) return false;
+    if (!(pass_.depth.usage & MTLTextureUsageShaderRead)) return true;
+    const auto it = depths_.find(pass_.depth_id);
+    return !rt_ && it != depths_.end() && !it->second.scaled && !it->second.scene && pass_.depth != scene_depth_;
+  }
+
+  // Records the open render pass's end; kept (open_stores_) if its stores
+  // can still be dropped.
+  void RecordPassEnd() {
+    const OpenStore o = deferred_;
+    deferred_ = {};
+    const uint64_t batch = rec_batch_;
+    __unsafe_unretained id<MTLTexture> const color = deferred_color_;
+    deferred_color_ = nil;
+    PassEnd end{this, o.depth != nil, o.stencil, 0};
+    end.color = color != nil;
+    Rec(end);
+    if (color) color_end_ = {batch == rec_batch_ ? color : nil, rec_.ops.empty() ? 0 : rec_.ops.back().at, batch, false};
+    if (!o.depth || o.read || batch != rec_batch_) return;  // (batch: Rec handed it over)
+    if (open_stores_batch_ != batch) open_stores_.clear();
+    open_stores_batch_ = batch;
+    open_stores_.push_back(o);
+    open_stores_.back().at = rec_.ops.back().at;
+  }
+
+  // RECOMP_SKIP_CLEARED_STORE (pass_actions.h): a pass on depth buffer
+  // `depth` is about to be recorded, clearing what `clear` says. What the
+  // last pass on it left there, if that pass's end is still in this batch
+  // and the clear is of the whole buffer (`whole`), nothing will read.
+  void DropClearedStores(__unsafe_unretained id<MTLTexture> depth, uint32_t clear, bool whole) {
+    if (open_stores_batch_ != rec_batch_) open_stores_.clear();
+    for (size_t i = 0; i < open_stores_.size(); i++) {
+      const OpenStore o = open_stores_[i];
+      if (o.depth != depth) continue;
+      open_stores_.erase(open_stores_.begin() + std::ptrdiff_t(i));  // (this pass reads or replaces it)
+      const uint8_t drop = whole ? uint8_t(clear & (o.stencil ? 6u : 2u)) : uint8_t(0);
+      if (o.read || !drop) return;
+      reinterpret_cast<PassEnd*>(rec_.bytes.data() + o.at)->drop = drop;
+      if (perf_) {
+        if (drop & 2) pc_.depth_drops++;
+        if (drop & 4) pc_.stencil_drops++;
+      }
+      return;
+    }
+  }
+
+  // A pass on `targets` of the colours is about to be recorded, writing them
+  // whole (`whole`) or loading them: what the last pass left in one is not
+  // stored if nothing will have read it, as with the depth.
+  void DropCoveredStore(const __unsafe_unretained id<MTLTexture>* targets, int count, bool whole) {
+    if (!color_end_.tex || std::find(targets, targets + count, color_end_.tex) == targets + count) return;
+    if (whole && !color_end_.read && color_end_.batch == rec_batch_) {
+      reinterpret_cast<PassEnd*>(rec_.bytes.data() + color_end_.at)->drop_color = true;
+      if (perf_) pc_.color_drops++;
+    }
+    color_end_ = {};
+  }
+
+  // The depth textures the draw being recorded samples are stored: that of
+  // the open pass, and those of the passes ended in this batch. (Only once
+  // a pass on such a texture has opened in this frame: sampled_stores_.)
+  void KeepSampledStores(const ShaderDraw& d, const Shader& vs, const Shader& ps) {
+    if (!deferred_.depth && (open_stores_.empty() || open_stores_batch_ != rec_batch_)) return;
+    auto keep = [&](const Shader& sh, uint32_t first, uint32_t count) {
+      for (uint32_t r = 0; r < count; r++) {
+        if (sh.sampler_type[r] == hlsl::ParamType::Void) continue;
+        const Tex* t = FindTex(d.textures[first + r]);
+        if (!t || !t->depth) continue;
+        if (t->tex == deferred_.depth) deferred_.read = true;
+        for (OpenStore& o : open_stores_)
+          if (t->tex == o.depth) o.read = true;
+      }
+    };
+    keep(ps, 0, std::min(ps.samplers, 16u));
+    keep(vs, 16, std::min(vs.samplers, 4u));
   }
 
   // A render pass's targets and load actions, as recorded for the
@@ -7778,6 +8060,9 @@ void main() {
     MTLClearColor clear_color;
     double clear_depth;
     uint8_t clear_stencil;
+    bool covered;      // the first draw writes all of the colour (FirstDrawCovers)
+    bool defer_store;  // the depth's and stencil's store left to PassEnd
+    bool defer_color;  // the colour's store left to PassEnd (ColorStoreCanWait)
     bool ml_into;  // the many lights' light drawn first (MlAddFlush)
     const RtManyLights* ml;
     // For the pass report: why it was opened, and the numbers (TexTag) of
@@ -7786,6 +8071,10 @@ void main() {
     PassWhy why;
     uint32_t tag[2];
   };
+
+  static char ColorLoadLetter(const PassDesc& pd) {
+    return !pd.targets ? '-' : (pd.clear & 1) ? 'C' : pd.covered ? 'D' : 'L';
+  }
 
   void BeginPassEncoder(bool depth_only_clear = false) {
     if (perf_) pc_.passes++;
@@ -7867,6 +8156,22 @@ void main() {
     pd.clear_color = clear_color_;
     pd.clear_depth = clear_depth_;
     pd.clear_stencil = clear_stencil_;
+    pd.covered = covers_next_ && !depth_only_clear && !(clear_flags_ & 1) && !ml_into;
+    if (perf_ && pd.covered) pc_.covered_loads++;
+    DropCoveredStore(pd.color, pd.targets, pd.covered || (pd.clear & 1));
+    pd.defer_color = pd.targets && !ml_into && ColorStoreCanWait();
+    if (pd.defer_color) deferred_color_ = pd.color[0];
+    if (pd.depth && StoreCanWait()) {
+      // (A clear reaches as far as the pass's smallest attachment.)
+      bool whole = true;
+      for (int i = 0; i < pd.targets; i++)
+        whole = whole && std::max<NSUInteger>(1, pd.color[i].width >> pd.level[i]) >= pd.depth.width &&
+                std::max<NSUInteger>(1, pd.color[i].height >> pd.level[i]) >= pd.depth.height;
+      DropClearedStores(pd.depth, pd.clear, whole);
+      pd.defer_store = true;
+      deferred_ = {pd.depth, 0, pd.stencil, false};
+      if (pd.depth.usage & MTLTextureUsageShaderRead) sampled_stores_ = true;
+    }
     pd.ml_into = ml_into;
     pd.ml = ml_.get();
     clear_flags_ = 0;
@@ -7877,20 +8182,22 @@ void main() {
         a.texture = pd.color[i];
         a.level = NSUInteger(pd.level[i]);
         // A clear clears every target, as D3D9's does.
-        a.loadAction = (pd.clear & 1) ? MTLLoadActionClear : MTLLoadActionLoad;
+        a.loadAction = (pd.clear & 1) ? MTLLoadActionClear : pd.covered ? MTLLoadActionDontCare : MTLLoadActionLoad;
         a.clearColor = pd.clear_color;
-        a.storeAction = MTLStoreActionStore;
+        a.storeAction = pd.defer_color ? MTLStoreActionUnknown : MTLStoreActionStore;
       }
+      if (pd.defer_color) rp.tileWidth = rp.tileHeight = kAverageTile;
       if (pd.depth) {
         rp.depthAttachment.texture = pd.depth;
         rp.depthAttachment.loadAction = (pd.clear & 2) ? MTLLoadActionClear : MTLLoadActionLoad;
         rp.depthAttachment.clearDepth = pd.clear_depth;
-        rp.depthAttachment.storeAction = MTLStoreActionStore;
+        const MTLStoreAction store = pd.defer_store ? MTLStoreActionUnknown : MTLStoreActionStore;
+        rp.depthAttachment.storeAction = store;
         if (pd.stencil) {
           rp.stencilAttachment.texture = pd.depth;
           rp.stencilAttachment.loadAction = (pd.clear & 4) ? MTLLoadActionClear : MTLLoadActionLoad;
           rp.stencilAttachment.clearStencil = pd.clear_stencil;
-          rp.stencilAttachment.storeAction = MTLStoreActionStore;
+          rp.stencilAttachment.storeAction = store;
         }
       }
       if (gp_on_) TimePass(rp, pd);
@@ -7912,7 +8219,8 @@ void main() {
       }
       if (labels_) {
         // For GPU traces: the pass's place in the frame, its size and what
-        // it loads (L), clears (C) or neither (-): colour, depth.
+        // it loads (L), clears (C), leaves undefined (D: covered) or has
+        // not (-): colour, depth.
         id<MTLTexture> t = pd.targets ? pd.color[0] : pd.depth;
         const int lv = pd.targets ? pd.level[0] : 0;
         enc_.label = [NSString
@@ -7920,7 +8228,7 @@ void main() {
                              (unsigned long)(t.width >> lv),
                              (unsigned long)(t.height >> lv), pd.targets,
                              (unsigned long)t.pixelFormat,
-                             pd.targets ? ((pd.clear & 1) ? 'C' : 'L') : '-',
+                             ColorLoadLetter(pd),
                              pd.depth ? ((pd.clear & 2) ? 'C' : 'L') : '-'];
       }
     });
@@ -9113,6 +9421,7 @@ void main() {
                                       options:MTLResourceStorageModeShared];
       }
       Settle();
+      if (color_end_.tex == tex) color_end_.read = true;
       EnsureFrame();
       __unsafe_unretained id<MTLTexture> src = tex;
       __unsafe_unretained id<MTLBuffer> out = readback_;
@@ -9216,6 +9525,7 @@ void main() {
     // (PassDesc::tag).
     std::vector<uint8_t> why;
     std::vector<std::array<uint32_t, 2>> tags;
+    std::vector<uint8_t> dropped;  // PassEnd::drop
     size_t current = kNoPass;            // the pass being encoded, if timed
   };
   static constexpr size_t kTimedPasses = 256;
@@ -9241,6 +9551,7 @@ void main() {
     // and its targets' numbers the last time (PassDesc::tag).
     int why[size_t(PassWhy::Count)] = {};
     uint32_t tag[2] = {};
+    int depth_drops = 0, stencil_drops = 0;  // not stored (PassEnd)
   };
   std::map<std::string, PassSum> gp_sum_;
   double gp_busy_ms_ = 0, gp_timed_ms_ = 0;
@@ -9298,7 +9609,7 @@ void main() {
     std::snprintf(name, sizeof name, "%lux%lu x%d fmt %lu %c%c",
                   (unsigned long)(t.width >> lv), (unsigned long)(t.height >> lv),
                   pd.targets, (unsigned long)t.pixelFormat,
-                  pd.targets ? ((pd.clear & 1) ? 'C' : 'L') : '-',
+                  ColorLoadLetter(pd),
                   pd.depth ? ((pd.clear & 2) ? 'C' : 'L') : '-');
     p.names.push_back(name);
     p.draws.resize(p.names.size());
@@ -9307,6 +9618,7 @@ void main() {
     p.why.back() = uint8_t(pd.why);
     p.tags.resize(p.names.size());
     p.tags.back() = {pd.tag[0], pd.tag[1]};
+    p.dropped.resize(p.names.size());
     MTLRenderPassSampleBufferAttachmentDescriptor* a = rp.sampleBufferAttachments[0];
     a.sampleBuffer = p.buf;
     a.startOfVertexSampleIndex = n * 2;
@@ -9322,6 +9634,12 @@ void main() {
     if (p.current >= p.draws.size()) return;
     p.draws[p.current]++;
     p.verts[p.current] += uint32_t(n);
+  }
+
+  // On the encoding thread: what the pass being timed does not store.
+  void GpDropped(uint8_t drop) {
+    PassTimes& p = gp_[gp_slot_];
+    if (p.current < p.dropped.size()) p.dropped[p.current] = drop;
   }
 
   // GpuTimer::next: the encoding thread's next pair of samples, named.
@@ -9410,6 +9728,10 @@ void main() {
         s.tag[0] = p->tags[i][0];
         s.tag[1] = p->tags[i][1];
       }
+      if (i < p->dropped.size()) {
+        s.depth_drops += p->dropped[i] & 2 ? 1 : 0;
+        s.stencil_drops += p->dropped[i] & 4 ? 1 : 0;
+      }
       gp_timed_ms_ += ms[i];
     }
     p->names.clear();
@@ -9417,6 +9739,7 @@ void main() {
     p->verts.clear();
     p->why.clear();
     p->tags.clear();
+    p->dropped.clear();
     p->current = kNoPass;
     if (!gp_report_) return;  // (timed for the frame log alone)
     gp_busy_ms_ += busy_s * 1e3;
@@ -9450,8 +9773,13 @@ void main() {
         std::snprintf(after, sizeof after, "  after %s%s, c%05x d%05x", PassWhyName(PassWhy(top)), share, s.tag[0],
                       s.tag[1]);
       }
-      std::snprintf(line, sizeof line, "  %6.2f ms  @%5.1f  %s%s  %.0f draws %.0fk vertices%s\n", s.ms / gp_frames_,
-                    s.order / s.frames, all[k].first.c_str(), in, s.draws / s.frames, s.verts / s.frames / 1e3, after);
+      char drops[64] = "";
+      if (s.depth_drops || s.stencil_drops)
+        std::snprintf(drops, sizeof drops, "  not stored: depth %d%%, stencil %d%%", 100 * s.depth_drops / s.frames,
+                      100 * s.stencil_drops / s.frames);
+      std::snprintf(line, sizeof line, "  %6.2f ms  @%5.1f  %s%s  %.0f draws %.0fk vertices%s%s\n",
+                    s.ms / gp_frames_, s.order / s.frames, all[k].first.c_str(), in, s.draws / s.frames,
+                    s.verts / s.frames / 1e3, after, drops);
       out += line;
     }
     std::fputs(out.c_str(), stderr);
@@ -9763,6 +10091,7 @@ void main() {
   float sharpness_ = 0.5f;  // RECOMP_SHARPNESS
   OutputCurve output_curve_;  // RECOMP_OUTPUT_CURVE
   DepthClearOptions depth_clear_;  // RECOMP_SKIP_CLEARED_DEPTH_COPY, RECOMP_DEPTH_ONLY_CLEAR
+  PassActionOptions pass_actions_;  // RECOMP_SKIP_COVERED_LOAD, _CLEARED_STORE, RECOMP_AVERAGE_IN_TILE
   AutoHdr hdr_;               // RECOMP_HDR
   // The screen's EDR headroom (1: none), read on the main thread every
   // second or so, and the presents since; the encoding thread's smoothed
@@ -9814,6 +10143,34 @@ void main() {
   uint64_t pass_sig_ = 0;
   bool pass_has_depth_ = false, pass_depth_used_ = false;
   std::unordered_map<uint64_t, uint8_t> pass_idle_;
+  // Pass actions (pass_actions.h), recording side: RecordDraw's word to the
+  // BeginPassEncoder it calls that its draw covers the colour targets; the
+  // open pass's depth buffer if its store is left to PassEnd (nil: not);
+  // the batch being recorded, counted, and the passes ended in batch
+  // open_stores_batch_ whose stores can still be dropped, one a depth
+  // buffer (`at`: their PassEnd's place in the batch; `read`: sampled
+  // since); whether depth textures are among them in this frame.
+  struct OpenStore {
+    __unsafe_unretained id<MTLTexture> depth = nil;
+    uint32_t at = 0;
+    bool stencil = false, read = false;
+  };
+  bool covers_next_ = false, sampled_stores_ = false;
+  // RECOMP_AVERAGE_IN_TILE: its tile function (nil: off, or not on this
+  // GPU); the open pass's colour target if its store is left to PassEnd, and
+  // the last such pass ended (as OpenStore; `tex` nil: none).
+  struct ColorEnd {
+    __unsafe_unretained id<MTLTexture> tex = nil;
+    uint32_t at = 0;
+    uint64_t batch = 0;
+    bool read = false;
+  };
+  id<MTLRenderPipelineState> tile_average_ = nil;
+  __unsafe_unretained id<MTLTexture> deferred_color_ = nil;
+  ColorEnd color_end_;
+  OpenStore deferred_;
+  uint64_t rec_batch_ = 1, open_stores_batch_ = 0;
+  std::vector<OpenStore> open_stores_;
   // The pass report's PassWhy, recording side: a caller's reason for the
   // EndEncoders it is about to call, why the last render pass ended, that
   // none has opened in this frame yet, and the last one's targets (compared
@@ -9968,6 +10325,9 @@ void main() {
     // was needed, those that had it attached and never used it; and the
     // passes whose first draw may cover the target (ColorLoadCandidate).
     uint64_t depth_passes = 0, bare_passes = 0, bare_splits = 0, idle_passes = 0, color_candidates = 0;
+    // pass_actions.h: passes whose colour was not loaded, and depth and
+    // stencil buffers a pass did not store.
+    uint64_t covered_loads = 0, depth_drops = 0, stencil_drops = 0, tile_averages = 0, color_drops = 0;
   };
   std::atomic<bool> perf_{false};
   std::atomic<bool> closing_{false};  // the device is going: prebuild blocks do nothing
