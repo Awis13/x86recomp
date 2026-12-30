@@ -2903,6 +2903,10 @@ class MetalDevice final : public Device {
 
   void RecordDraw(const ShaderDraw& d) {
     EnsureTarget();
+    if (d.instance_count > 1 && !d.vs_program && !(warned_ & 0x400)) {
+      warned_ |= 0x400;
+      WarnF("gfx: a draw of %u instances without vs_program: they are drawn wrong\n", d.instance_count);
+    }
     const ShaderId vs_id = d.vs_program ? InstancedShaderFor(d) : d.vs;
     auto vit = shaders_.find(vs_id), pit = shaders_.find(d.ps);
     if (vit == shaders_.end() || pit == shaders_.end()) return;

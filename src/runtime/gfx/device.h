@@ -448,7 +448,8 @@ struct ShaderDraw {
   // Instancing: the draw is of one instance, and streams of stride 0 hold
   // its data; or, where the device can (HasHardwareInstancing), of
   // `instance_count`, and streams with an instance_divisor hold theirs.
-  // Then vs_program is needed, what `vs` was made from.
+  // Then vs_program is needed, what `vs` was made from (without it the draw
+  // is wrong, and the device says so once).
   bool instanced = false;
   uint32_t instance_count = 1;
   const hlsl::Program* vs_program = nullptr;
