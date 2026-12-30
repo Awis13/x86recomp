@@ -638,7 +638,8 @@ void DrawCounted(Device& d, gfx::ShaderDraw& sd, const char* what) {
   // Instancing (SetStreamSourceFreq, indexed draws only): stream 0 has
   // INDEXEDDATA | the number of instances, the others INSTANCEDATA | how
   // many instances share an element. Use hardware instancing in one GPU draw
-  // when supported (and ray-tracing capture is not active); otherwise fall
+  // when supported (and ray tracing, which takes a draw per instance, is
+  // off); otherwise fall
   // back to one draw per instance with stride 0.
   constexpr uint32_t kIndexedData = 0x40000000, kInstanceData = 0x80000000;
   const uint32_t freq0 = d.streams[0].freq;
@@ -646,9 +647,9 @@ void DrawCounted(Device& d, gfx::ShaderDraw& sd, const char* what) {
   const uint32_t instances = instanced ? std::max<uint32_t>(freq0 & 0x3FFFFFFF, 1) : 1;
   gfx::VertexStream per_instance[16];
   sd.instanced = instanced;
-  // Buffer versions only for a device that asks (ray tracing).
+  // Buffer versions only for a device that asks.
   const bool versions = d.buffer_versions;
-  bool hw_instancing = instanced && instances > 1 && !versions && d.gfx->HasHardwareInstancing();
+  bool hw_instancing = instanced && instances > 1 && d.gfx->HasHardwareInstancing() && !d.gfx->RayTracingOn();
   const uint64_t frame = versions ? d.gfx->FrameSerial() : 0;
   for (int s = 0; s < 16; s++) {
     const Device::Stream& st = d.streams[s];

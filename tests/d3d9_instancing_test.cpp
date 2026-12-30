@@ -1,11 +1,12 @@
 // d3d9_instancing_test: SetStreamSourceFreq's instanced draws as they reach
 // gfx::Device. The same random calls (streams, offsets, strides and
 // frequencies, instances past a buffer's end, plain draws between the
-// instanced ones) go to three Direct3D 9 devices over recording ones: one
+// instanced ones) go to four Direct3D 9 devices over recording ones: one
 // that draws instances at once (HasHardwareInstancing), one that cannot,
-// and one that can but asks for buffer versions (ray tracing captures the
-// vertices of a draw, so it needs a draw per instance). Every draw recorded
-// is expanded to what each of its instances reads: the lists must be the
+// one that can but traces rays (that captures the vertices of a draw, so it
+// needs a draw per instance), and one that asks for buffer versions without
+// tracing rays, which still draws them at once. Every draw recorded is
+// expanded to what each of its instances reads: the lists must be the
 // same, and that of a reference written here from Direct3D 9's rules.
 
 #include <array>
@@ -44,12 +45,13 @@ struct Instance {
 
 class Recorder final : public gfx::Device {
  public:
-  Recorder(bool at_once, bool versions) : at_once_(at_once), versions_(versions) {}
+  Recorder(bool at_once, bool versions, bool rays) : at_once_(at_once), versions_(versions), rays_(rays) {}
   std::vector<Instance> instances;
   size_t draws = 0, states = 0;
 
   bool HasHardwareInstancing() const override { return at_once_; }
   bool TracksBufferContents() const override { return versions_; }
+  bool RayTracingOn() const override { return rays_; }
   void DrawShader(const gfx::ShaderDraw& d) override {
     draws++;
     states += d.state_count;
@@ -107,7 +109,7 @@ class Recorder final : public gfx::Device {
   void Present() override {}
 
  private:
-  bool at_once_, versions_;
+  bool at_once_, versions_, rays_;
 };
 
 // The guest thread: registers and a stack.
@@ -167,12 +169,13 @@ int main() {
   const uint32_t scratch = stack;
   g_stack_top = stack + 0x10000 - 0x100;
 
-  // The devices: at once, one at a time, and with buffer versions.
-  Recorder* rec[3];
-  uint32_t dev[3];
-  for (int k = 0; k < 3; k++) {
+  // The devices: at once, one at a time, with ray tracing (and the buffer
+  // versions it asks for), and with buffer versions alone.
+  Recorder* rec[4];
+  uint32_t dev[4];
+  for (int k = 0; k < 4; k++) {
     auto d = std::make_shared<d3d9::Device>();
-    auto r = std::make_unique<Recorder>(k != 1, k == 2);
+    auto r = std::make_unique<Recorder>(k != 1, k >= 2, k == 2);
     rec[k] = r.get();
     d->gfx = std::move(r);
     d->buffer_versions = d->gfx->TracksBufferContents();
@@ -270,15 +273,16 @@ int main() {
     }
     std::vector<Instance> expected;
     Expect(streams, indexed, want, &expected);
-    for (int k = 0; k < 3; k++) {
-      const char* const names[3] = {"at once", "one at a time", "with buffer versions"};
+    for (int k = 0; k < 4; k++) {
+      const char* const names[4] = {"at once", "one at a time", "with ray tracing", "with buffer versions"};
       if (rec[k]->instances != expected) {
         std::printf("FAIL step %d, %s: %zu instances in %zu draws, expected %zu instances\n", step, names[k],
                     rec[k]->instances.size(), rec[k]->draws, expected.size());
         failed++;
       }
       // One at a time: a draw per instance, unless they can be drawn at once.
-      if (rec[k]->draws != expected.size() && (k || rec[k]->draws != 1)) {
+      // Buffer versions alone make no difference to that.
+      if (k == 3 ? rec[k]->draws != rec[0]->draws : rec[k]->draws != expected.size() && (k || rec[k]->draws != 1)) {
         std::printf("FAIL step %d, %s: %zu draws for %zu instances\n", step, names[k], rec[k]->draws, expected.size());
         failed++;
       }
