@@ -399,7 +399,6 @@ struct TaaParams {
   float w_per_px;      // the weight's rise per pixel of motion
   float gamma;         // the clip box's half size, in standard deviations
   uint reset;
-  uint direct;     // write the result to `out` too (no sharpening after)
   uint reversed;   // depth stored as 1 - d (m takes it so): the nearest is the largest
 };
 half3 rgb_to_ycocg(half3 c) {
@@ -418,14 +417,14 @@ float3 taa_history(texture2d<half> h, sampler s, float2 uv, float2 size, float2 
                    float3(h.sample(s, float2(p12.x, p3.y)).rgb) * e;
   return max(r / (a + b + c + d + e), 0.0);
 }
-kernel void taa_cs(texture2d<half, access::read> color [[texture(0)]],
-                   depth2d<float, access::read> depth [[texture(1)]],
-                   texture2d<half> history [[texture(2)]],
-                   texture2d<half, access::write> history_out [[texture(3)]],
-                   texture2d<half, access::write> out [[texture(4)]],
-                   constant TaaParams& p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
-  const uint2 size = uint2(color.get_width(), color.get_height());
-  if (gid.x >= size.x || gid.y >= size.y) return;
+struct TaaOut {
+  half4 history [[color(0)]];
+  half4 out [[color(1)]];  // only where the pass has it (no sharpening after)
+};
+fragment TaaOut taa_fs(TriOut in [[stage_in]], texture2d<half, access::read> color [[texture(0)]],
+                       depth2d<float, access::read> depth [[texture(1)]],
+                       texture2d<half> history [[texture(2)]], constant TaaParams& p [[buffer(0)]]) {
+  const uint2 size = uint2(color.get_width(), color.get_height()), gid = uint2(in.pos.xy);
   const int2 last = int2(size) - 1;
   half3 mean = 0.0h, sq = 0.0h;
   float3 filtered = 0.0;
@@ -468,8 +467,7 @@ kernel void taa_cs(texture2d<half, access::read> color [[texture(0)]],
     }
   }
   const half4 o = half4(max(ycocg_to_rgb(res), 0.0h), 1.0h);
-  history_out.write(o, gid);
-  if (p.direct != 0) out.write(o, gid);
+  return {o, o};
 }
 // The volumetric fog (gfx/rt_fog.h) over the finished scene, a draw
 // blended into the back buffer (the colour there times the transmittance up
@@ -605,7 +603,7 @@ class MetalDevice final : public Device {
       // RECOMP_UPSCALER=metalfx: MetalFX's temporal antialiasing of the
       // scene (before the HUD); metalfx-spatial: SMAA at the internal
       // resolution, then MetalFX's spatial upscale (no history, a fraction
-      // of the temporal one's cost); taa: this device's own (taa_cs), at the
+      // of the temporal one's cost); taa: this device's own (taa_fs), at the
       // back buffer's size only. RECOMP_RENDER_SCALE (0.25-1, default 1)
       // draws the scene smaller and upscales it (metalfx, metalfx-spatial
       // or bilinear).
@@ -5495,8 +5493,13 @@ class MetalDevice final : public Device {
     const NSUInteger w = NSUInteger(bb_w_), h = NSUInteger(bb_h_);
     if (taa_pipe_ && taa_src_.width == w && taa_src_.height == h) return true;
     if (!taa_pipe_) {
+      MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+      pd.vertexFunction = [internal_lib_ newFunctionWithName:@"tri_vs"];
+      pd.fragmentFunction = [internal_lib_ newFunctionWithName:@"taa_fs"];
+      pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+      if (!RcasActive(sharpness_)) pd.colorAttachments[1].pixelFormat = backbuffer_.pixelFormat;
       NSError* err = nil;
-      taa_pipe_ = [dev_ newComputePipelineStateWithFunction:[internal_lib_ newFunctionWithName:@"taa_cs"] error:&err];
+      taa_pipe_ = [dev_ newRenderPipelineStateWithDescriptor:pd error:&err];
       if (!taa_pipe_) FatalF("gfx: TAA pipeline: %s", err.localizedDescription.UTF8String);
     }
     for (int i = 0; i < 2; i++) {
@@ -5506,7 +5509,7 @@ class MetalDevice final : public Device {
                                                                                    height:h
                                                                                 mipmapped:NO];
       td.storageMode = MTLStorageModePrivate;
-      td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+      td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
       taa_history_[i] = [dev_ newTextureWithDescriptor:td];
     }
     if (taa_src_) Keep(taa_src_);
@@ -5538,7 +5541,7 @@ class MetalDevice final : public Device {
   // RCAS from src into the back buffer (the same size), in the frame's
   // command buffer, before the HUD.
   void EncodeSharpen(id<MTLTexture> src, id<MTLTexture> back, float con) {
-    id<MTLComputeCommandEncoder> e = [cmd_ computeCommandEncoder];
+    id<MTLComputeCommandEncoder> e = TimedCompute(cmd_, "rcas");
     [e setComputePipelineState:rcas_pipe_];
     [e setTexture:src atIndex:0];
     [e setTexture:back atIndex:1];
@@ -5882,12 +5885,12 @@ void main() {
     if (upscaler_ == Upscaler::Smaa) {
       SmaaEncode(low, back);
     } else if (upscaler_ == Upscaler::Taa && scene_depth_ && HaveCamera() && EnsureTaa()) {
-      struct {  // taa_cs's TaaParams
+      struct {  // taa_fs's TaaParams
         float m[16];
         float inv_size[2];
         float jitter[2];
         float w_min, w_max, w_per_px, gamma;
-        uint32_t reset, direct, reversed, pad;
+        uint32_t reset, reversed, pad[2];
       } tp = {};
       static_assert(sizeof tp == 112);
       const bool reversed = ReversedDepth(scene_depth_.pixelFormat);
@@ -5905,44 +5908,40 @@ void main() {
       tp.w_per_px = 0.1f;
       tp.gamma = 1.0f;
       const float sharp = sharpness_, con = RcasConstant(sharp);
-      tp.direct = RcasActive(sharp) ? 0 : 1;
       __unsafe_unretained id<MTLTexture> depth = scene_depth_, h_in = taa_history_[taa_cur_],
                                          h_out = taa_history_[taa_cur_ ^ 1], src = taa_src_;
-      __unsafe_unretained id<MTLComputePipelineState> pipe = taa_pipe_, sharpen = rcas_pipe_;
+      __unsafe_unretained id<MTLRenderPipelineState> pipe = taa_pipe_;
       taa_cur_ ^= 1;
       Rec([=, this] {
-        // Sharpened (the default), the resolve writes only the history and
-        // the sharpening the back buffer, after it (the encoder's dispatches
-        // run in order): it reads the composite where it is. Else the
-        // composite is copied first and resolved from the copy into the
-        // back buffer (0.5 ms a frame at 3440 x 1440).
+        // Sharpened (the default), the resolve draws only the history, and
+        // the sharpening writes the back buffer from it: the resolve reads
+        // the composite where it is. Else the composite is copied first and
+        // resolved from the copy into the back buffer (0.5 ms a frame at
+        // 3440 x 1440). A draw, not a compute kernel: the same bits in an
+        // eighth less time (Apple M5).
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = h_out;
+        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         __unsafe_unretained id<MTLTexture> color = back;
-        if (sharp <= 0.0f) {
+        if (!RcasActive(sharp)) {
           id<MTLBlitCommandEncoder> bl = TimedBlit(cmd_, "taa copy");
           [bl copyFromTexture:back toTexture:src];
           [bl endEncoding];
           color = src;
+          rp.colorAttachments[1].texture = back;
+          rp.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+          rp.colorAttachments[1].storeAction = MTLStoreActionStore;
         }
-        id<MTLComputeCommandEncoder> e = TimedCompute(cmd_, "taa");
-        [e setComputePipelineState:pipe];
-        [e setTexture:color atIndex:0];
-        [e setTexture:depth atIndex:1];
-        [e setTexture:h_in atIndex:2];
-        [e setTexture:h_out atIndex:3];
-        // (Not written but where direct: the back buffer, read at 0 when
-        // sharpened, not bound for writing too.)
-        [e setTexture:sharp > 0.0f ? h_out : back atIndex:4];
-        [e setBytes:&tp length:sizeof tp atIndex:0];
-        [e dispatchThreads:MTLSizeMake(NSUInteger(lw), NSUInteger(lh), 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
-        if (RcasActive(sharp)) {  // the same encoder: Metal orders the two dispatches' texture use
-          [e setComputePipelineState:sharpen];
-          [e setTexture:h_out atIndex:0];
-          [e setTexture:back atIndex:1];
-          [e setBytes:&con length:sizeof con atIndex:0];
-          [e dispatchThreads:MTLSizeMake(NSUInteger(lw), NSUInteger(lh), 1)
-              threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
-        }
+        id<MTLRenderCommandEncoder> e = TimedRender(cmd_, rp, "taa");
+        [e setRenderPipelineState:pipe];
+        [e setFragmentTexture:color atIndex:0];
+        [e setFragmentTexture:depth atIndex:1];
+        [e setFragmentTexture:h_in atIndex:2];
+        [e setFragmentBytes:&tp length:sizeof tp atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [e endEncoding];
+        if (RcasActive(sharp)) EncodeSharpen(h_out, back, con);
       });
     } else if (upscaler_ == Upscaler::MetalFX && scene_depth_ && HaveCamera() && EnsureScaler()) {
       struct M16 {
@@ -9759,7 +9758,8 @@ void main() {
   bool scaler_failed_ = false, fx_reset_ = true;
   id<MTLTexture> motion_tex_ = nil, fx_depth_ = nil, fx_out_ = nil;
   id<MTLRenderPipelineState> motion_pipe_ = nil;
-  id<MTLComputePipelineState> taa_pipe_ = nil, rcas_pipe_ = nil;  // EnsureTaa; EnsureSharpen
+  id<MTLRenderPipelineState> taa_pipe_ = nil;    // EnsureTaa
+  id<MTLComputePipelineState> rcas_pipe_ = nil;  // EnsureSharpen
   float sharpness_ = 0.5f;  // RECOMP_SHARPNESS
   OutputCurve output_curve_;  // RECOMP_OUTPUT_CURVE
   DepthClearOptions depth_clear_;  // RECOMP_SKIP_CLEARED_DEPTH_COPY, RECOMP_DEPTH_ONLY_CLEAR
