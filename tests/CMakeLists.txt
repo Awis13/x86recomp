@@ -572,6 +572,21 @@ if(APPLE)
   set_tests_properties(rt_denoise PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "MTL_DEBUG_LAYER=1")
 endif()
 
+# metal_taa_test: the Metal device's own temporal antialiasing, with a
+# hidden window: edges antialiased, plain areas and the HUD as drawn, and
+# no compute work but the sharpening's (skipped without a Metal device or a
+# window). The device's caches go to a home folder in the build tree; macOS.
+if(APPLE AND NOT RECOMP_IOS)
+  add_executable(metal_taa_test metal_taa_test.mm)
+  set_source_files_properties(metal_taa_test.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-std=c++20")
+  target_include_directories(metal_taa_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+  target_link_libraries(metal_taa_test PRIVATE recomp_gfx recomp_hlsl SDL3::SDL3 "-framework Metal"
+                        "-framework Foundation")
+  add_test(NAME metal_taa COMMAND metal_taa_test)
+  set_tests_properties(metal_taa PROPERTIES SKIP_RETURN_CODE 77
+    ENVIRONMENT "CFFIXED_USER_HOME=${CMAKE_CURRENT_BINARY_DIR}/metal_taa_home")
+endif()
+
 # metal_output_curve_test: the curve the Metal backend puts the frame
 # through on its way to the window (gfx/output_curve.h), its setting and
 # output_curve on the GPU against the curves written out (the GPU part
